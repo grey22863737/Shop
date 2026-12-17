@@ -16,7 +16,7 @@ from aiogram.dispatcher.filters.state import State, StatesGroup
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 
 # ==================== НАСТРОЙКИ ИЗ ENV ====================
-BOT_TOKEN = os.getenv("9009214631:AAH-beHwy4Mb6Iz9-fHRKNsU7YQGSmbq2o4", "").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
