@@ -3,3 +3,4 @@ aiohttp==3.8.6
 asyncpg
 python-dotenv
 beautifulsoup4
+playwright
