@@ -217,7 +217,12 @@ async def init_db():
         await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS price_cny DOUBLE PRECISION DEFAULT 0;")
         await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'local';")
         await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS album_id TEXT;")
-        await con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_products_album_id ON products(album_id) WHERE album_id IS NOT NULL;")
+        await con.execute("""
+    DELETE FROM products a USING products b
+    WHERE a.id > b.id AND a.album_id = b.album_id AND a.album_id IS NOT NULL;
+""")
+await con.execute("DROP INDEX IF EXISTS idx_products_album_id;")
+await con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_products_album_id ON products(album_id);")
 
         existing = {r["name"] for r in await con.fetch("SELECT name FROM products WHERE source='local' OR source IS NULL")}
         for item in DEMO_PRODUCTS:
