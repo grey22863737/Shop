@@ -1,9 +1,0 @@
-services:
-  - type: web
-    name: shop
-    env: python
-    plan: free
-    buildCommand: |
-      pip install -r requirements.txt
-      playwright install chromium --with-deps
-    startCommand: python main.py
