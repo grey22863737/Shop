@@ -1,0 +1,3495 @@
+import asyncio
+import base64
+import colorsys
+import io
+import json
+import gzip
+import hmac
+import logging
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from html import escape, unescape
+import hashlib
+import time
+from urllib.parse import quote, unquote, parse_qsl, urlparse
+
+import asyncpg
+from aiohttp import web, ClientSession
+from aiogram import Bot, Dispatcher, types
+from aiogram.contrib.fsm_storage.memory import MemoryStorage
+from aiogram.dispatcher import FSMContext
+from aiogram.dispatcher.filters.state import State, StatesGroup
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo, InputFile
+from PIL import Image
+
+# ==================== ENV ====================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "Gtey65").lstrip("@").lower()
+WEBAPP_URL = (os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip()
+PORT = int(os.getenv("PORT", "10000"))
+
+PAYMENT_DETAILS = os.getenv("PAYMENT_DETAILS", "Перевод на карту: 2200 0000 0000 0000 (Сбербанк)")
+REVIEWS_URL = "https://t.me/otzovi643"
+SUPPORT_URL = "https://t.me/mishcorj0102"
+CONTACTS_URL = "https://t.me/mishcorj0102"
+ETA_TEXT = os.getenv("ETA_TEXT", "7–14 дней")
+YUPOO_FIXED_CNY = float(os.getenv("YUPOO_FIXED_CNY", "200"))
+
+try:
+    MD_TZ = ZoneInfo("Europe/Chisinau")
+except Exception:
+    MD_TZ = timezone(timedelta(hours=2))
+
+PRICE_RE = r"(\d+(?:[.,]\d+)?)\s*(?:Y(?![A-Za-z0-9])|¥|￥|元|CNY)|[¥￥]\s*(\d+(?:[.,]\d+)?)"
+STRIP_RE = r"(?<!\d)\d{2,4}(?:[.,]\d+)?\s*(?:Y(?![A-Za-z0-9])|¥|￥|元|CNY)|[¥￥]\s*\d+(?:[.,]\d+)?"
+
+MAX_PHOTOS_PER_COLOR = 10
+MAX_COLORS = 5
+
+DEFAULT_PHOTO_ID = os.getenv(
+    "DEFAULT_PHOTO_ID",
+    "AgACAgIAAxkBAAIEHWsj9329GUqMdb7OmZrGeQEuf5ZUAAIiLGsbEYAgSScXgeEwGRKpAQADAgADeAADPQQ"
+).strip()
+# =========================================================
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+log = logging.getLogger("shop_bot")
+
+bot = Bot(token=BOT_TOKEN, parse_mode=types.ParseMode.HTML)
+dp = Dispatcher(bot, storage=MemoryStorage())
+
+CATEGORIES = ["Обувь", "Верхняя одежда", "Нижняя одежда", "Аксессуары"]
+STATUSES = ["Принят", "Оформление", "Отправка", "Отправлен", "В пути", "Доставлен", "Отменён"]
+EMOJI_IDS = {"catalog": "5436318760006863764", "cart": "5938492039971737551", "fav": "6030425896546996257",
+             "orders": "5778672437122045013", "reviews": "6037421444789440735", "support": "5891207662678317861",
+             "contacts": "6028346797368283073", "search": "5888620056551625531"}
+HELP_TEXT = f'Возникли трудности с оформлением заказа? Пиши <tg-emoji emoji-id="{EMOJI_IDS["support"]}">👤</tg-emoji> @mishcorj0102'
+LAST_ORDER: dict = {}
+ORDER_SQL = "SELECT o.*, u.username FROM orders o LEFT JOIN users u ON u.user_id=o.user_id WHERE o.id=$1"
+
+pool: asyncpg.Pool = None
+ADMIN_IDS = set()
+ADMIN_ADD_CODE = os.getenv("ADMIN_ADD_CODE", "8790468").strip()
+img_cache: dict = {}
+MEDIA_GROUPS: dict = {}
+FX = {"CNY": 1.0, "RUB": 11.9, "EUR": 0.128, "USD": 0.138, "MDL": 2.45}
+
+HOODIE_COLOR_PHOTOS = {
+    "Темно зеленый": [
+        "https://photo.yupoo.com/vx798134596/be0d69c1/09fd9fc7.jpg",
+        "https://photo.yupoo.com/vx798134596/b0fb43cf/a873b585.jpg",
+        "https://photo.yupoo.com/vx798134596/d5354ecc/78c2f565.jpg",
+        "https://photo.yupoo.com/vx798134596/1a9f8a02/60f0ee41.jpg",
+        "https://photo.yupoo.com/vx798134596/2a4e6a84/b9cddb98.jpg",
+    ],
+    "Синий": [
+        "https://photo.yupoo.com/vx798134596/3eccef50/9dc81dc1.jpg",
+        "https://photo.yupoo.com/vx798134596/3ba867d3/0e97ecaf.jpg",
+        "https://photo.yupoo.com/vx798134596/dfd49f82/0378e5eb.jpg",
+        "https://photo.yupoo.com/vx798134596/5851d6ca/20897237.jpg",
+        "https://photo.yupoo.com/vx798134596/a24872dd/fa6118fa.jpg",
+    ],
+    "Серый": [
+        "https://photo.yupoo.com/vx798134596/3dde0b84/9bc3951a.jpg",
+        "https://photo.yupoo.com/vx798134596/c896a846/72ca186e.jpg",
+        "https://photo.yupoo.com/vx798134596/702fa5ec/6859465f.jpg",
+        "https://photo.yupoo.com/vx798134596/3b4beb0a/ef48f8ff.jpg",
+        "https://photo.yupoo.com/vx798134596/8cda4bcd/abcf0e91.jpg",
+        "https://photo.yupoo.com/vx798134596/ec28bfb9/65a62bcf.jpg",
+    ],
+    "Черный": [
+        "https://photo.yupoo.com/vx798134596/f13507d4/5b9719d3.jpg",
+        "https://photo.yupoo.com/vx798134596/aa7d9f12/99c0f383.jpg",
+        "https://photo.yupoo.com/vx798134596/eb3629ba/43d7745a.jpg",
+        "https://photo.yupoo.com/vx798134596/bd6d48d2/58203713.jpg",
+    ],
+    "Темно-серый": [
+        "https://photo.yupoo.com/vx798134596/612aa2ce/2ed7befb.jpg",
+        "https://photo.yupoo.com/vx798134596/26fbd989/95437c1d.jpg",
+        "https://photo.yupoo.com/vx798134596/0b436e99/22eca4bc.jpg",
+        "https://photo.yupoo.com/vx798134596/b3a1b352/ab278992.jpg",
+    ],
+}
+
+DEMO_PRODUCTS = [
+    ("Верхняя одежда", "Winter Jacket Oversize", "Warm padded jacket, water-repellent fabric, loose fit.", 6490, "S,M,L,XL", "Чёрный,Хаки,Графит"),
+    ("Верхняя одежда", "Puffer Arctic Pro", "Insulated puffer jacket up to -25C, lightweight.", 11900, "M,L,XL,XXL", "Чёрный,Тёмно-синий"),
+    ("Верхняя одежда", "Tech Nylon Bomber", "Matte nylon bomber, ribbed cuffs, minimal fit.", 5490, "S,M,L,XL", "Чёрный,Олива"),
+    ("Обувь", "Nike Air Basic", "Everyday sneakers with Air cushioning.", 7990, "40,41,42,43,44", "Белый,Чёрный"),
+    ("Обувь", "New Balance 530", "Retro silhouette, breathable upper.", 9290, "40,41,42,43,44,45", "Серебристый,Белый"),
+    ("Верхняя одежда", "Hoodie Fleece Premium", "Heavyweight fleece hoodie 340g, soft inside.", 3490, "S,M,L,XL,2XL", "Серый,Чёрный,Бежевый"),
+    ("Верхняя одежда", "Crewneck Heavyweight", "Cotton crewneck sweatshirt 400g, keeps shape.", 3890, "M,L,XL,2XL", "Чёрный,Кремовый"),
+    ("Верхняя одежда", "Longsleeve Base Layer", "Basic longsleeve for daily wear.", 2190, "S,M,L,XL", "Белый,Чёрный,Хаки"),
+    ("Верхняя одежда", "Basic Tee Cotton", "100% cotton, regular fit.", 1990, "S,M,L,XL", "Белый,Чёрный,Олива"),
+    ("Нижняя одежда", "Cargo Pants Utility", "Straight cargo pants with side pockets.", 4690, "M,L,XL", "Чёрный,Серый,Хаки"),
+    ("Нижняя одежда", "Wide Leg Denim", "Wide straight jeans, high waist.", 4290, "S,M,L,XL", "Синий,Чёрный"),
+    ("Нижняя одежда", "Socks (3 pairs)", "Dense cotton socks, basic colors.", 690, "Универсальный", "Чёрный,Белый,Серый"),
+    ("Аксессуары", "Classic Cap", "Adjustable strap, dense cotton, embroidery.", 1290, "Универсальный", "Чёрный,Белый,Красный"),
+]
+
+
+
+def webapp_full_url() -> str:
+    if not WEBAPP_URL:
+        return ""
+    sep = "&" if "?" in WEBAPP_URL else "?"
+    return f"{WEBAPP_URL}{sep}v=127"
+
+
+def price_bundle(price_rub: int, price_cny: float = 0):
+    # В базе исторически хранится внутренний эквивалент в RUB/CNY;
+    # покупателю показываем только MDL, USD и EUR.
+    if price_cny and price_cny > 0:
+        cny = float(price_cny)
+    else:
+        cny = float(price_rub or 0) / max(FX.get("RUB", 11.9), 0.0001)
+    return {
+        "price": int(price_rub or round(cny * FX.get("RUB", 11.9))),
+        "price_cny": round(cny, 2),
+        "price_mdl": round(cny * FX.get("MDL", 2.45), 2),
+        "price_usd": round(cny * FX.get("USD", 0.138), 2),
+        "price_eur": round(cny * FX.get("EUR", 0.128), 2),
+    }
+
+
+# ===== ЦЕНЫ (только товары Yupoo: price_cny = закупка) =====
+EUR_PER_CNY = 0.13953
+DELIVERY_EUR_KG = 20
+
+# вес пары в кг
+SHOE_WEIGHT_RUN, SHOE_WEIGHT_BASIC, SHOE_WEIGHT_BOOT = 1.5, 1.9, 2.3
+BOOT_RE = r"boot|ботин|сапог|\bugg|угг|chelsea|timberland|martens"
+RUN_RE = r"\brun|бегов|спортив|marathon|pegasus|vaporfly|alphafly|\bgel[- ]|asics|salomon|hoka|vomero"
+MARGIELA_RE = r"margiela|\bgats?\b|german army|маржел|марджел"
+
+
+def sale_eur(category: str, name: str, cny: float) -> float:
+    n = (name or "").lower()
+    k, floor = 1.35, 0
+    if category == "Обувь":
+        if re.search(BOOT_RE, n):
+            weight = SHOE_WEIGHT_BOOT
+        elif re.search(RUN_RE, n):
+            weight = SHOE_WEIGHT_RUN
+        else:
+            weight = SHOE_WEIGHT_BASIC
+        if cny > 350:
+            floor = 100
+        if re.search(MARGIELA_RE, n):
+            floor = 110
+    elif category == "Аксессуары":
+        weight, k = 0.3, 2
+    elif re.search(r"sock|носк|\btee\b|t-shirt|футболк|long ?sleeve|лонгслив", n):
+        weight, k = 0.2, 2
+    elif category == "Нижняя одежда":
+        weight, floor = 0.8, 45
+    elif re.search(r"jacket|puffer|bomber|coat|куртк|пухов", n):
+        weight, floor = 1.2, 45
+    else:
+        weight, floor = 0.7, 45
+    price = (round(cny * EUR_PER_CNY, 2) + weight * DELIVERY_EUR_KG) * k
+    if k < 2:
+        price = max(floor, round(price / 2.5) * 2.5)
+    return round(price, 2)
+
+
+def product_bundle(p):
+    if eur := p.get("fixed_eur"):
+        cny = eur / FX["EUR"]
+        return {"price": int(round(cny * FX["RUB"])), "price_mdl": round(cny * FX["MDL"]),
+                "price_usd": round(cny * FX["USD"], 2), "price_eur": round(eur, 2)}
+    if p["source"] != "yupoo":
+        return price_bundle(p["price"], p["price_cny"] or 0)
+    eur = sale_eur(p["category"], p["name"], float(p["price_cny"] or YUPOO_FIXED_CNY))
+    cny = eur / FX["EUR"]
+    return {"price": int(round(cny * FX["RUB"])), "price_mdl": round(cny * FX["MDL"]),
+            "price_usd": round(cny * FX["USD"], 2), "price_eur": eur}
+
+
+def item_money(x):
+    p = x if "price_eur" in x else price_bundle(x.get("price", 0))
+    return p["price_mdl"], p["price_usd"], p["price_eur"]
+
+
+def order_totals(items):
+    return [round(sum(v), 2) for v in zip(*map(item_money, items))] or [0, 0, 0]
+
+
+def fmt_money(v):
+    return f"{v[0]:.0f} MDL · ${v[1]:.2f} · €{v[2]:.2f}"
+
+
+def product_link(pid, color):
+    base = webapp_full_url()
+    return f"{base}&product={pid}&color={quote(color)}" if base else ""
+
+
+def yupoo_link(album_id, photo_url):
+    a = re.match(r"yupoo_album:(\d+)", album_id or "")
+    st = re.search(r"photo\.yupoo\.com/([^/]+)/", photo_url or "")
+    return f"https://{st.group(1)}.x.yupoo.com/albums/{a.group(1)}?uid=1" if a and st else ""
+
+
+def get_size_type(category: str) -> str:
+    if category == "Обувь":
+        return "Обувь (EU 36–46)"
+    if category == "Аксессуары":
+        return "Универсальный (One Size)"
+    if category == "Нижняя одежда":
+        return "Размер одежды / обуви по карточке"
+    return "Одежда (XS–3XL)"
+
+
+def normalize_img(u: str) -> str:
+    if not u:
+        return ""
+    u = str(u).strip().strip('"\'')
+    u = u.replace("\\/", "/").replace("\\u002f", "/").replace("\\u002F", "/").replace("&amp;", "&")
+    if u.startswith("//"):
+        u = "https:" + u
+    elif u.startswith("photo."):
+        u = "https://" + u
+    u = re.sub(r"/(?:small|square|big|thumb)\.(jpg|jpeg|png|webp)(\?.*)?$", r"/medium.\1", u, flags=re.I)
+    return u
+
+
+def thumb_url(u: str) -> str:
+    no_scheme = u.replace("https://", "").replace("http://", "")
+    return f"https://images.weserv.nl/?url={quote(no_scheme)}&w=120"
+
+
+def clean_yupoo_title(title: str) -> str:
+    t = (title or "").strip()
+    t = re.split(r"\s*\|\s*(?:album|yolo66|Supplier|WhatsApp|YOLO\d+)", t, flags=re.I)[0].strip()
+    t = re.sub(r"\s*\|\s*\d+\s*$", "", t).strip()
+    t = re.sub(r"[\u4e00-\u9fff]+", " ", translate_terms(t))
+    t = re.sub(r"\s+", " ", t).strip(" -_|")
+    return t
+
+
+def english_fallback_name(category: str, aid: str) -> str:
+    mapping = {"Обувь": "Shoes", "Верхняя одежда": "Clothing", "Нижняя одежда": "Bottomwear", "Аксессуары": "Accessory"}
+    return f"{mapping.get(category, 'Product')} #{aid}"
+
+
+def guess_category(title: str) -> str:
+    """Распределяет товар по одному из четырёх разделов каталога."""
+    # хвост поставщика убираем: внутри «WhatsApp» есть «hat»
+    t = re.split(r"\|\s*(?:album|yolo\d*|supplier|whatsapp)|whatsapp", title or "", flags=re.I)[0]
+    t = t.lower().replace("ё", "е")
+    if re.search(r"(?<!\d)(?:3[5-9]|4[0-2])\s*[-–—~]\s*(?:4[0-8])(?!\d)", t) or shoe_model(t):
+        return "Обувь"
+    shoe_words = [
+        "ботин", "туфл", "лофер", "слипон", "сандал", "кед", "кроссов", "обув",
+        "сапог", "угг", "ugg", "boot", "boots", "chelsea", "loafer", "sandal",
+        "slipper", "moccasin", "derby", "oxford", "timberland", "jordan", "dunk",
+        "yeezy", "gats", "sneaker", "shoe", "air max", "air force", "af1", "new balance",
+        "samba", "gazelle", "superstar", "campus", "forum", "shox", "vapormax", "crocs", "nike air", "air jordan", "air max", "air force",
+        "rick owens", "balenciaga", "mcqueen", "puma", "asics", "converse", "vans",
+        "鞋子", "男鞋", "女鞋", "运动鞋", "板鞋", "帆布鞋", "跑鞋", "篮球鞋",
+        "马丁靴", "雪地靴", "运动鞋", "板鞋", "凉鞋", "拖鞋", "皮鞋", "鞋"
+    ]
+    if any(w in t for w in shoe_words):
+        return "Обувь"
+    accessory_words = [
+        "часы", "watch", "watches", "ремень", "belt", "сумк", "bag", "рюкзак", "backpack",
+        "кошел", "wallet", "очк", "glasses", "cap", "кепк", "hat", "шапк", "шарф", "scarf",
+        "браслет", "bracelet", "кольц", "ring", "цепоч", "necklace", "перчатк", "glove",
+        "饰品", "帽子", "包", "腰带", "手表", "眼镜", "皮带", "钥匙扣", "手链"
+    ]
+    # латинские слова ищем только целиком, русские и китайские — как часть слова
+    if any(re.search(rf"\b{w}(?:e?s)?\b", t) if w.isascii() else w in t for w in accessory_words):
+        return "Аксессуары"
+    lower_words = [
+        "носк", "sock", "штаны", "pants", "trousers", "cargo", "брюк", "шорт", "shorts",
+        "jogger", "sweatpant", "джинс", "jeans", "denim", "裤子", "长裤", "短裤", "运动裤", "袜",
+        "legging", "леггинс", "трико", "underwear", "underpants", "briefs", "boxers", "трусы"
+    ]
+    if any(w in t for w in lower_words):
+        return "Нижняя одежда"
+    # Остальные предметы одежды относятся к верхней одежде.
+    return "Верхняя одежда"
+
+
+def parse_sizes_from_title(title: str, cat: str) -> str:
+    t = title or ""
+    if cat == "Аксессуары" or (cat == "Нижняя одежда" and any(w in (title or "").lower() for w in ["носк", "sock"])):
+        return "Универсальный"
+
+    if cat == "Обувь":
+        # Размеры EU: не подставляем буквенные размеры одежды для обуви.
+        m_shoe = re.search(r"(?<![\d.])(3[5-9]|4[0-8])(?:\.5)?\s*[-–—~]\s*(3[5-9]|4[0-8])(?:\.5)?(?!\d)", t)
+        if m_shoe:
+            a, b = int(m_shoe.group(1)), int(m_shoe.group(2))
+            if a <= b <= 48:
+                return ",".join(str(x) for x in range(a, b + 1))
+        nums = re.findall(r"\b(3[5-9]|4[0-8])\b", t)
+        if len(nums) >= 2:
+            return ",".join(sorted(set(nums), key=int))
+        return "36,37,38,39,40,41,42,43,44,45"
+
+    size_map = {
+        "xs": "XS", "s": "S", "m": "M", "l": "L", "xl": "XL",
+        "2xl": "2XL", "xxl": "2XL", "3xl": "3XL", "xxxl": "3XL",
+        "4xl": "4XL", "5xl": "5XL"
+    }
+    order = ["XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL", "5XL"]
+    m_cl = re.search(
+        r"\b(xs|s|m|l|xl|xxl|2xl|xxxl|3xl|4xl|5xl)\s*[-–—]\s*(xs|s|m|l|xl|xxl|2xl|xxxl|3xl|4xl|5xl)\b",
+        t, re.I
+    )
+    if m_cl:
+        a = size_map[m_cl.group(1).lower()]
+        b = size_map[m_cl.group(2).lower()]
+        if a in order and b in order:
+            i, j = order.index(a), order.index(b)
+            if i <= j:
+                return ",".join(order[i:j + 1])
+    return "S,M,L,XL,2XL,3XL"
+
+
+# ===== АНГЛИЙСКИЕ НАЗВАНИЯ =====
+# Длинные фразы идут раньше коротких (сортируются по длине ниже).
+NAME_TRANSLATIONS = {
+    "新百伦": "New Balance", "耐克": "Nike", "阿迪达斯": "Adidas", "亚瑟士": "Asics", "彪马": "Puma",
+    "匡威": "Converse", "万斯": "Vans", "萨洛蒙": "Salomon", "巴黎世家": "Balenciaga", "马吉拉": "Maison Margiela",
+    "乔丹": "Jordan", "椰子": "Yeezy", "昂跑": "On Running", "古驰": "Gucci", "迪奥": "Dior", "路易威登": "Louis Vuitton",
+    "黑白": "Black White", "黑色": "Black", "白色": "White", "灰色": "Grey", "红色": "Red", "蓝色": "Blue",
+    "绿色": "Green", "棕色": "Brown", "米色": "Beige", "粉色": "Pink", "黄色": "Yellow", "紫色": "Purple",
+    "银色": "Silver", "金色": "Gold", "橙色": "Orange",
+    "运动鞋": "Sneakers", "板鞋": "Skate Shoes", "跑鞋": "Running Shoes", "篮球鞋": "Basketball Shoes",
+    "帆布鞋": "Canvas Shoes", "马丁靴": "Boots", "雪地靴": "Snow Boots", "凉鞋": "Sandals", "拖鞋": "Slippers",
+    "皮鞋": "Leather Shoes", "卫衣": "Hoodie", "外套": "Jacket", "羽绒服": "Down Jacket", "短袖": "T-Shirt",
+    "长袖": "Longsleeve", "长裤": "Pants", "短裤": "Shorts", "帽子": "Cap", "袜子": "Socks",
+    "кроссовки": "Sneakers", "кеды": "Sneakers", "ботинки": "Boots", "куртка": "Jacket", "пуховик": "Down Jacket",
+    "худи": "Hoodie", "свитшот": "Sweatshirt", "футболка": "T-Shirt", "лонгслив": "Longsleeve",
+    "штаны": "Pants", "брюки": "Pants", "джинсы": "Jeans", "шорты": "Shorts", "носки": "Socks",
+    "кепка": "Cap", "шапка": "Beanie", "сумка": "Bag", "рюкзак": "Backpack", "ремень": "Belt", "часы": "Watch",
+    "черные": "Black", "черный": "Black", "белые": "White", "белый": "White", "серые": "Grey", "серый": "Grey",
+    "красный": "Red", "синий": "Blue", "зеленый": "Green", "бежевый": "Beige", "коричневый": "Brown",
+}
+CJK_CYR_RE = r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffefА-Яа-яЁё]+"
+
+
+def translate_terms(text: str) -> str:
+    t = (text or "").replace("ё", "е").replace("Ё", "Е")
+    for src in sorted(NAME_TRANSLATIONS, key=len, reverse=True):
+        t = re.sub(re.escape(src), f" {NAME_TRANSLATIONS[src]} ", t, flags=re.I)
+    return t
+
+
+SHORT_MODELS = (
+    (r"(?:\b(?:Nike\s+)?(?:Air\s+)?)\bA?J ?(\d{1,2})\b", r"Air Jordan \1"),
+    (r"(?:\bNike\s+)?\bAF[- ]?1\b", "Nike Air Force 1"),
+    (r"(?:\bSalomon\s+)?\bXT[- ]?Q(?:UEST)?\b\s*/?", "Salomon XT-Quest "),
+)
+
+
+def english_name(name: str, category: str, pid) -> str:
+    """Название только на английском; в базе ничего не меняется."""
+    t = re.sub(CJK_CYR_RE, " ", translate_terms(name))
+    for pattern, full in SHORT_MODELS:
+        t = re.sub(pattern, full, t, flags=re.I)
+    t = re.sub(r"[\[(]\s*[\])]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" -_|,.:/&+")
+    if len(re.findall(r"[A-Za-z]", t)) < 2:
+        return english_fallback_name(category, str(pid))
+    return t
+
+
+def public_name(name: str) -> str:
+    """Название для покупателя: без закупочной цены."""
+    t = re.sub(STRIP_RE, " ", name or "", flags=re.I)
+    t = re.sub(r"[【\[(]\s*[】\])]", " ", t)
+    return re.sub(r"\s+", " ", t).strip(" -_|,.:") or "Товар"
+
+
+def model_name(name: str) -> str:
+    """Только модель: без фабрики (batch) и размеров."""
+    t = public_name(name)
+    t = re.sub(r"\bbatch\s*[:：]\s*[A-Za-z0-9]+", " ", t, flags=re.I)
+    t = re.sub(r"\b(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,8}[\s\-_]*batch\b|\bbatch\b", " ", t, flags=re.I)
+    t = re.sub(r"\b(?:LJR|PKGOD|PK|H12|G5)\b", " ", t, flags=re.I)
+    num = r"(?:3[5-9]|4\d)(?:\.5)?"
+    t = re.sub(rf"(?:\b(?:sizes?|eur?)\b\s*[:：]?\s*)?(?<![\d\-]){num}\s*[-–—]\s*{num}(?![\d\-])", " ", t, flags=re.I)
+    t = re.sub(rf"\s{num}\s+{num}\s*$", " ", t)
+    let = r"(?:XS|S|M|L|XL|XXL|XXXL|2XL|3XL|4XL|5XL)"
+    t = re.sub(rf"\b{let}\s*[-–—]\s*{let}\b", " ", t, flags=re.I)
+    t = re.sub(r"\bsizes?\b\s*[:：]?", " ", t, flags=re.I)
+    t = re.sub(r"[\[(]\s*[\])]", " ", t)
+    return re.sub(r"\s+", " ", t).strip(" -_|,.:/#&+") or public_name(name)
+
+
+COLOR_RE = (r"(?<!off-)(?<!off )\b(?:(?:dark|light)\s+)?(?:black|white|grey|gray|blue|red|green|brown|beige|pink|yellow|orange|"
+            r"purple|silver|gold|navy|cream|khaki|olive|sail|tan|burgundy|maroon|ivory|charcoal|graphite|"
+            r"turquoise|teal|violet|lilac|mint|coral|sand|apricot|multicolor)\b")
+GENERIC_NAMES = {"new balance", "maison margiela", "air jordan", "rick owens", "louis vuitton"}
+# артикулы: Nike (DD1391-100, 555088-134), Asics (1201A019-108), Adidas (IE3438)
+ARTICLE_RE = r"\b(?:[A-Z]{1,3}\d{4}[- ]\d{3}|\d{6}[- ]\d{3}|\d{4}[A-Z]\d{3}(?:[- ]\d{3})?|[A-Z]{2}\d{4})\b"
+STYLE_RE = r"\b([A-Z]{2}\d{4}|\d{6})[- ]\d{3}\b"   # первая часть = модель, после дефиса = цвет
+SALOMON_RE = r"salomon|\bxt-|speedcross|\bacs\b"
+
+
+def base_model(name: str) -> str:
+    """Название без цвета и артикула: по нему объединяются расцветки."""
+    t = re.sub(ARTICLE_RE, " ", name, flags=re.I)
+    if re.search(SALOMON_RE, t, re.I):
+        t = re.sub(r"\bL?\d{6,8}\b", " ", t)   # у Salomon номер = расцветка
+    t = re.sub(COLOR_RE, " ", t, flags=re.I)
+    t = re.sub(r"\bcolou?r(?:way)?s?\b", " ", t, flags=re.I)
+    t = re.sub(r"(?<!\w)[/&+\-]+(?!\w)|[\[(]\s*[\])]|[,;|]", " ", t)
+    return re.sub(r"\s+", " ", t).strip(" -_|,.:/#&+")
+
+
+# модели обуви: все расцветки и коллаборации одной модели идут в одну карточку
+SHOE_MODELS = (
+    (r"\bshox[\s-]*tl\b", "Nike Shox TL"),
+    (r"\bshox[\s-]*r4\b", "Nike Shox R4"),
+    (r"\bshox[\s-]*nz\b", "Nike Shox NZ"),
+    (r"\b(?:air[\s-]*force(?:[\s-]*(?:1|one)(?!\d))?|af[\s-]?1(?!\d))", "Nike Air Force 1"),
+    (r"\b(?:air[\s-]*jordan|jordan|aj)[\s-]*(\d{1,2})(?![\d.])", "Air Jordan {}"),
+    (r"\bsb[\s-]*dunk|\bdunk\b.*\bsb\b", "Nike SB Dunk"),
+    (r"\bdunks?\b", "Nike Dunk"),
+    (r"\bair[\s-]*max[\s-]*(plus|tn|dn8|dn|\d{1,4})\b", "Nike Air Max {}"),
+    (r"\b(?:new[\s-]*balance|nb)\b.*?(?<![A-Za-z0-9-])[A-Z]{0,2}(2002R?|1906[RADL]?|9060|1000|860|99[0-3](?:v\d)?|327|530|550|574|480|740|610|1080|204L)(?!\d)", "New Balance {}"),
+    (r"\byeezy\b.*?(?<![A-Za-z0-9-])(350|380|450|500|700|750|slide|foam)(?!\d)", "Adidas Yeezy {}"),
+    (r"\b(samba|gazelle|campus|spezial|superstar)\b", "Adidas {}"),
+    (r"\bgel[\s-]*(kayano[\s-]*14|1130|1090|nyc)\b", "Asics Gel-{}"),
+    (r"\b(blazer|cortez|vomero|p-?6000)\b", "Nike {}"),
+    (r"\b(kobe|lebron)[\s-]*(\d{1,2})?\b", "Nike {}"),
+    (r"\b(?:balenciaga|blcg)\b.*\b(track|triple[\s-]*s|3xl|10xl|cargo)\b", "Balenciaga {}"),
+    (r"\b(xt-?6|xt-?4|speedcross|xt-quest)\b", "Salomon {}"),
+    (r"\b(speedcat)\b", "Puma {}"),
+    (r"\b(old[\s-]*skool|sk8)\b", "Vans {}"),
+    (r"\b(chuck[\s-]*70)\b", "Converse {}"),
+    (r"\b(ultra[\s-]*boost)\b", "Adidas {}"),
+)
+
+
+def shoe_model(name: str):
+    for pattern, title in SHOE_MODELS:
+        m = re.search(pattern, name, re.I)
+        if not m:
+            continue
+        if m.groups():
+            g = " ".join(x for x in m.groups() if x)
+            g = g.upper().replace("V", "v") if g[0].isdigit() else g.title()
+            title = title.format("2002R" if g == "2002" else g)
+        # Low / Mid / High — разные модели; у Air Force 1 «Low» — обычная версия
+        h = re.search(r"\b(low|mid|high|hi)\b", name, re.I)
+        h = {"hi": "High"}.get(h.group(1).lower(), h.group(1).title()) if h else ""
+        if title == "Nike Air Force 1":
+            if re.search(r"\bshadow\b", name, re.I):
+                title += " Shadow"
+            h = "" if h == "Low" else h
+        return f"{title} {h}".strip()
+    return None
+
+
+# бренды и общие слова: сами по себе не называют модель
+BRAND_RE = (r"\b(?:nike|adidas|puma|asics|reebok|new balance|air jordan|jordan|salomon|vans|converse|balenciaga|gucci|dior|prada|"
+            r"louis vuitton|maison margiela|rick owens|wmns|w|sb|air|max|zoom|originals?|sneakers?|shoes?)\b")
+
+
+EXTRA_COLORS = (r"\b(?:wheat|volt|university|royal|bred|chicago|panda|triple|metallic|neon|rose|sky|wine|coffee|"
+                r"camo|denim|off[- ]white(?=\s*$)|men'?s?|women'?s?|unisex|new|version|sneakers?|shoes?|size)\b")
+
+
+def shoe_core(name: str) -> str:
+    """Ключ модели: без цветов, артикулов, номеров поставщика и общих слов."""
+    t = base_model(model_name(name)).lower()
+    t = re.sub(EXTRA_COLORS, " ", t, flags=re.I)
+    t = re.sub(BRAND_RE, " ", t)
+    words = [w for w in re.findall(r"[a-z0-9]+", t)
+             if not (len(w) >= 5 and any(c.isdigit() for c in w)) and not re.fullmatch(r"p\d{2,4}", w)]
+    core = "".join(words)
+    return core if re.search(r"[a-z]{2}", re.sub(r"low|mid|high", "", core)) else ""
+
+
+def variant_key(category, name):
+    if category == "Обувь" and (model := shoe_model(name)):
+        return category, model
+    # «Running Shoes» без модели — не название: такие не объединяем
+    if category == "Обувь" and re.fullmatch(r"(?:(?:running|basketball|skate|canvas|leather|casual|sports?)\s*)?(?:shoes|sneakers)?",
+                                            base_model(model_name(name)).lower()):
+        return None
+    if category == "Обувь" and (core := shoe_core(name)):
+        return category, core
+    base = base_model(name).lower()
+    compact = re.sub(r"[\s\-_]+", "", base)
+    # обувь с понятным названием модели объединяется независимо от артикула
+    if category == "Обувь":
+        core = " ".join(re.sub(BRAND_RE, " ", base).split())
+        if re.search(r"[a-z]{2}", re.sub(r"\b(?:low|mid|high)\b", "", core)):
+            return category, re.sub(r"[\s\-_]+", "", core)
+    code = re.search(STYLE_RE, name, re.I)
+    # без Low/Mid/High в названии разные модели отличаем по первой части артикула
+    if code and not re.search(r"\b(?:low|mid|high)\b", base):
+        return category, compact, code.group(1).upper()
+    if base in GENERIC_NAMES or (len(base.split()) < 2 and base != "gats"):
+        return None
+    return category, compact
+
+
+# ручные объединения: все товары с этим словом в названии идут в одну карточку.
+# Порядок важен: «BLCG Defender» попадёт в Defender, а не в BLCG
+MERGE_RULES = (
+    ("Обувь", r"\bgats\b", "Gats"),
+    ("Обувь", r"\bdefender\b", "Defender"),
+    ("Обувь", r"\b(?:balenciaga|blcg)\b.*\brunning\b|(?<!\bon )\brunning\b(?!\s+shoes?\b)", "Running"),
+    ("Обувь", r"\bblcg\b", "BLCG"),
+    ("Верхняя одежда", r"\bhellstar\b", "HELLSTAR"),
+    ("Верхняя одежда", r"\bamiri\b", "AMIRI"),
+)
+TSHIRT_RE = r"\bt[- ]?shirts?\b|\btees?\b|футболк|短袖|T恤"
+
+
+def merge_title(category: str, name: str, description: str = ""):
+    for cat, pattern, title in MERGE_RULES:
+        if category == cat and re.search(pattern, name, re.I):
+            return title
+    # Clothing объединяем только для футболок
+    if (category == "Верхняя одежда" and re.search(r"\bclothing\b", name, re.I)
+            and re.search(TSHIRT_RE, f"{name} {description}", re.I)):
+        return "Clothing"
+    return None
+
+
+def normalize_sizes(category: str, sizes: str) -> str:
+    """Чинит размеры обуви: «35,47» — это диапазон, «Универсальный» — ошибка импорта."""
+    if category != "Обувь":
+        return sizes
+    parts = [x.strip() for x in (sizes or "").split(",") if x.strip()]
+    nums = [int(x) for x in parts if x.isdigit()]
+    if len(parts) == 2 and len(nums) == 2 and nums[1] - nums[0] >= 5:
+        return ",".join(str(x) for x in range(nums[0], nums[1] + 1))
+    if not parts or all(not re.search(r"\d", x) for x in parts):
+        return ",".join(str(x) for x in range(36, 46))
+    return sizes
+
+
+VARIANT_FIELDS = ("price", "price_mdl", "price_usd", "price_eur", "sizes")
+
+
+def group_variants(items):
+    groups = {}
+    for it in items:
+        groups.setdefault(it.pop("_key", None) or it["id"], []).append(it)
+    out = []
+    for members in groups.values():
+        head = members[0]
+        titles = [m.pop("_title", None) for m in members]
+        manual = [m.pop("_manual", None) for m in members][0]
+        head["ids"] = [m["id"] for m in members]
+        if len(members) > 1:
+            photos, src, info = {}, {}, {}
+            for m in members:
+                variants = [(k, v) for k, v in m["color_photos"].items() if v] or [("", [m["photo_url"]])]
+                found = " ".join(re.findall(COLOR_RE, m["name"], re.I)).title()
+                for key, arr in variants:
+                    if found and len(variants) == 1:
+                        label = found
+                    elif key not in ("", "Стандарт"):
+                        label = key
+                    elif code := re.search(ARTICLE_RE + r"|\b\d{6}\b", m["name"], re.I):
+                        label = code.group(0)
+                    else:
+                        label = f"Расцветка {len(photos) + 1}"
+                    label, n, first = label[:26], 2, label[:26]
+                    while label in photos:
+                        label, n = f"{first} {n}", n + 1
+                    photos[label], src[label] = arr, [m["id"], key]
+                    info[label] = {f: m.get(f) for f in VARIANT_FIELDS}
+            name = titles[0] or (head["category"] == "Обувь" and shoe_model(head["name"])) or base_model(head["name"])
+            # поиск по артикулу и названию любой расцветки
+            head["search"] = " ".join(dict.fromkeys(" ".join(m["name"] for m in members).split()))
+            head.update(name=name, description=f"Model: {name}", color_photos=photos,
+                        colors=",".join(photos), color_src=src, variants=info)
+        if manual:
+            head.update(name=manual, description=f"Model: {manual}")
+        out.append(head)
+    return out
+
+
+def parse_price_sizes_cat(title: str, aid: str = ""):
+    price_cny = YUPOO_FIXED_CNY
+    m_p = re.search(PRICE_RE, title or "", re.I)
+    if m_p:
+        try:
+            price_cny = float((m_p.group(1) or m_p.group(2)).replace(",", "."))
+        except Exception:
+            pass
+
+    cat = guess_category(title)
+    sizes = parse_sizes_from_title(title, cat)
+    clean_name = public_name(clean_yupoo_title(title))
+    latin_name = re.sub(r"[^A-Za-z0-9\s\-_/&+()\[\].,:#]+", " ", clean_name)
+    latin_name = re.sub(r"\s+", " ", latin_name).strip()
+    if len(latin_name) < 3:
+        latin_name = english_fallback_name(cat, aid or str(abs(hash(title or "item")) % 10000))
+    return price_cny, sizes, cat, latin_name[:120]
+
+
+async def _http_get(url: str, headers: dict = None, timeout: int = 10) -> str:
+    try:
+        async with ClientSession(headers=headers or {}) as s:
+            async with s.get(url, timeout=timeout, allow_redirects=True) as r:
+                if r.status == 200:
+                    return await r.text(errors="ignore")
+    except Exception:
+        pass
+    return ""
+
+
+yupoo_limit = asyncio.Semaphore(4)
+
+
+async def fetch_text_parallel(url: str):
+    m = re.search(r"https?://([a-zA-Z0-9\-]+)\.x\.yupoo\.com", url)
+    store = m.group(1) if m else "unknown"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+        "Referer": f"https://{store}.x.yupoo.com/" if store != "unknown" else "https://yupoo.com/",
+    }
+    # без uid=1 Yupoo вместо альбома отдаёт «album is not exist»
+    if re.search(r"/albums/\d+", url) and "uid=" not in url:
+        url += ("&" if "?" in url else "?") + "uid=1"
+    for pause in (0, 3, 8):
+        await asyncio.sleep(pause)
+        async with yupoo_limit:  # не больше 4 запросов сразу, иначе Yupoo блокирует
+            html = await _http_get(url, headers=headers, timeout=20)
+        if html and len(html) > 1000 and "album is not exist" not in html:
+            return html, "direct", f"direct:{len(html)}"
+    html = await _http_get(f"https://r.jina.ai/{url}", timeout=15)
+    if html and len(html) > 500:
+        return html, "jina", f"jina:{len(html)}"
+    html = await _http_get(f"https://api.codetabs.com/v1/proxy?quest={quote(url, safe='')}", timeout=15)
+    return html, "ct", f"ct:{len(html)}"
+
+
+def extract_all_album_photos(html: str):
+    """Извлекает все изображения Yupoo, включая lazy-load/data-src и URL в JSON."""
+    raw = str(html or "")
+    raw = (raw.replace("\\/", "/").replace("\\u002f", "/")
+              .replace("\\u002F", "/").replace("&amp;", "&")
+              .replace("\\x3D", "=").replace("\\u003d", "="))
+    # Сначала берём полные URL, не требуя расширение в конце пути:
+    # у Yupoo часть ссылок содержит параметры или суффиксы размера.
+    patterns = [
+        r"https?://photo\.yupoo\.com/[^\s\"'<>\\]+",
+        r"//photo\.yupoo\.com/[^\s\"'<>\\]+",
+        r"photo\.yupoo\.com/[^\s\"'<>\\]+",
+        r"(?:src|data-src|data-origin-src|data-original|data-lazy-src|content)\s*=\s*[\"']([^\"']*photo\.yupoo\.com[^\"']*)",
+    ]
+    candidates = []
+    for pat in patterns:
+        for m in re.finditer(pat, raw, re.I):
+            candidates.append(m.group(1) if m.lastindex else m.group(0))
+    norm, seen = [], set()
+    for item in candidates:
+        item = item.strip().rstrip(";,.)]}")
+        item = item.replace("\\/", "/").replace("&amp;", "&")
+        # Отбрасываем аватары/иконки, оставляем изображения товара.
+        ni = normalize_img(item)
+        if not ni or "photo.yupoo.com/" not in ni.lower():
+            continue
+        if not re.search(r"\.(?:jpg|jpeg|png|webp)(?:[?#].*)?$", ni, re.I):
+            continue
+        key = ni.split("?", 1)[0]
+        if key not in seen and not any(x in key.lower() for x in ("avatar", "logo", "icon")):
+            seen.add(key)
+            norm.append(ni)
+    return norm
+
+
+def extract_category_albums(html: str):
+    html = str(html or "").replace("\\/", "/").replace("\\u002f", "/").replace("\\u002F", "/").replace("&amp;", "&")
+    albums = []
+    seen = set()
+
+    for m in re.finditer(r'<a[^>]+album__main[^>]*>.*?</a>', html, re.I | re.S):
+        block = m.group(0)
+        hm = re.search(r'href=["\']([^"\']+)["\']', block, re.I)
+        if not hm:
+            continue
+        idm = re.search(r"/albums/(\d+)", hm.group(1))
+        if not idm:
+            continue
+        aid = idm.group(1)
+        if aid in seen:
+            continue
+        seen.add(aid)
+        tm = re.search(r'title=["\']([^"\']+)["\']', block, re.I) or re.search(r'alt=["\']([^"\']+)["\']', block, re.I)
+        title = re.sub(r"<[^>]+>", "", tm.group(1)).strip() if tm else ""
+        cm = re.search(r'(?:data-src|data-origin-src|src)=["\']([^"\']*photo\.yupoo\.com[^"\']+)["\']', block, re.I)
+        cover = normalize_img(cm.group(1)) if cm else ""
+        albums.append({"album_id": aid, "name": title, "cover_url": cover})
+
+    # Also collect album links from collection cards rendered as data attributes
+    # or embedded JSON. Keep the first pass results and merge unique IDs.
+    pos_list = []
+    for m in re.finditer(r"/albums/(\d+)", html, re.I):
+        pos_list.append((m.start(), m.group(1)))
+
+    img_matches = list(re.finditer(r'(?:https?:)?//?[^\s"\'<>\\\)]*photo\.yupoo\.com/[^\s"\'<>\\\)]+?\.(?:jpg|jpeg|png|webp)', html, re.I))
+
+    for pos, aid in pos_list:
+        if aid in seen:
+            continue
+        seen.add(aid)
+        best_img = ""
+        best_dist = 10**9
+        for im in img_matches:
+            dist = abs(im.start() - pos)
+            if dist < best_dist and dist < 3000:
+                best_dist = dist
+                best_img = normalize_img(im.group(0))
+        win = html[max(0, pos - 500):min(len(html), pos + 500)]
+        tm = re.search(r'title=["\']([^"\']{2,200})["\']', win, re.I) or re.search(r'alt=["\']([^"\']{2,200})["\']', win, re.I)
+        title = re.sub(r"<[^>]+>", "", tm.group(1)).strip() if tm else ""
+        albums.append({"album_id": aid, "name": title, "cover_url": best_img})
+
+    return albums
+
+
+def extract_album_page_info(html: str, aid: str, store: str):
+    html = str(html or "").replace("\\/", "/").replace("\\u002f", "/").replace("\\u002F", "/").replace("&amp;", "&")
+    title = ""
+    tm = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+    if tm:
+        title = re.sub(r"<[^>]+>", "", tm.group(1)).strip()
+    title = re.sub(r"\s*\|\s*.*yupoo.*$", "", title, flags=re.I).strip()
+    if not title or title.lower() in ("yupoo", "album", "albums") or title.upper().startswith("IMG_"):
+        title = f"Product {store} #{aid}"
+    img_url = ""
+    og = re.search(r'(?:property|name)=["\']og:image["\'][^>]*content=["\']([^"\']+)', html, re.I) or re.search(r'content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\']og:image["\']', html, re.I)
+    if og:
+        img_url = normalize_img(og.group(1))
+    if not img_url:
+        imgs = extract_all_album_photos(html)
+        if imgs:
+            img_url = imgs[0]
+    return title, img_url
+
+
+def get_webpage_img_and_title(message: types.Message):
+    title, img = "", ""
+    wp = getattr(message, "web_page", None)
+    if wp:
+        title = getattr(wp, "title", "") or getattr(wp, "description", "") or ""
+        photo = getattr(wp, "photo", None)
+        if isinstance(photo, list) and photo:
+            img = getattr(photo[-1], "url", "") or ""
+        elif photo:
+            img = getattr(photo, "url", "") or ""
+        if not img:
+            thumb = getattr(wp, "thumbnail", None)
+            if thumb:
+                img = getattr(thumb, "url", "") or ""
+    return title, img
+
+
+async def fetch_fx_rates():
+    global FX
+    try:
+        async with ClientSession() as s:
+            async with s.get("https://open.er-api.com/v6/latest/CNY", timeout=8) as r:
+                d = (await r.json()).get("rates") or {}
+                if d.get("CNY") and d.get("RUB") and d.get("USD") and d.get("EUR") and d.get("MDL"):
+                    FX = {
+                        "CNY": 1.0,
+                        "RUB": float(d["RUB"]),
+                        "EUR": float(d.get("EUR", 0.128)),
+                        "USD": float(d["USD"]),
+                        "MDL": float(d.get("MDL", 2.45)),
+                    }
+    except Exception as e:
+        log.warning(f"FX: {e}")
+
+
+async def download_thumb(url: str) -> bytes:
+    try:
+        async with ClientSession() as session:
+            async with session.get(url, timeout=10) as resp:
+                if resp.status == 200:
+                    return await resp.read()
+    except Exception:
+        pass
+    return b""
+
+
+def classify_pixel_color(r: float, g: float, b: float) -> str:
+    h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+    h *= 360.0
+    if s < 0.16 or v < 0.12:
+        if v < 0.28:
+            return "Черный"
+        if v > 0.78:
+            return "Белый"
+        if v < 0.42:
+            return "Темно-серый"
+        return "Серый"
+    if h < 15 or h >= 340:
+        if v > 0.65 and s < 0.45:
+            return "Бежевый"
+        if v < 0.45:
+            return "Коричневый"
+        if s > 0.55 and v > 0.45:
+            return "Красный"
+        return "Бордовый"
+    if h < 40:
+        if v < 0.45:
+            return "Коричневый"
+        if s < 0.35 and v > 0.65:
+            return "Бежевый"
+        return "Оранжевый"
+    if h < 68:
+        if s < 0.45 and v < 0.65:
+            return "Хаки"
+        if v > 0.65 and s > 0.45:
+            return "Желтый"
+        return "Бежевый"
+    if h < 165:
+        if v < 0.38:
+            return "Темно-зеленый"
+        return "Зеленый"
+    if h < 200:
+        if v < 0.5:
+            return "Синий"
+        return "Голубой"
+    if h < 250:
+        if v < 0.35:
+            return "Темно-синий"
+        return "Синий"
+    if h < 290:
+        return "Фиолетовый"
+    return "Розовый"
+
+
+def detect_color_from_image_bytes(data: bytes) -> str:
+    try:
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+        w, h = img.size
+        crop = img.crop((int(w * 0.22), int(h * 0.22), int(w * 0.78), int(h * 0.78)))
+        crop = crop.resize((40, 40))
+        counts = {}
+        for px in crop.getdata():
+            c = classify_pixel_color(*px)
+            counts[c] = counts.get(c, 0) + 1
+        if not counts:
+            return "Стандарт"
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+    except Exception:
+        return "Стандарт"
+
+
+async def group_photos_by_color(photos):
+    if len(photos) <= MAX_PHOTOS_PER_COLOR:
+        return {"Стандарт": photos[:5]}
+
+    max_analyze = min(len(photos), 80)
+    step = max(1, len(photos) // max_analyze)
+    indices = list(range(0, len(photos), step))[:max_analyze]
+
+    tasks = [download_thumb(thumb_url(photos[idx])) for idx in indices]
+    blobs = await asyncio.gather(*tasks)
+
+    by_color = {}
+    for idx, blob in zip(indices, blobs):
+        if not blob:
+            continue
+        color = detect_color_from_image_bytes(blob)
+        by_color.setdefault(color, []).append(photos[idx])
+
+    if not by_color:
+        return {"Стандарт": photos[:5]}
+
+    sorted_colors = sorted(by_color.items(), key=lambda kv: -len(kv[1]))
+    if len(sorted_colors) > MAX_COLORS:
+        merged = sorted_colors[:MAX_COLORS - 1]
+        rest = []
+        for _, arr in sorted_colors[MAX_COLORS - 1:]:
+            rest.extend(arr)
+        merged.append(("Другие", rest))
+        sorted_colors = merged
+
+    groups = {}
+    for color, arr in sorted_colors:
+        if arr:
+            groups[color] = arr[:5]
+    return groups or {"Стандарт": photos[:5]}
+
+
+async def upsert_product(con, category, name, description, price_rub, price_cny, photo_url, sizes, colors, source, album_id, photo_id=None, color_photos=None):
+    row = await con.fetchrow("SELECT id FROM products WHERE album_id=$1 ORDER BY id LIMIT 1", album_id)
+    if row:
+        await con.execute(
+            """UPDATE products SET category=$2, name=$3, description=$4, price=$5, price_cny=$6,
+               photo_url=CASE WHEN photos_manual THEN photo_url ELSE $7 END, sizes=$8,
+               colors=CASE WHEN photos_manual THEN colors ELSE $9 END, source=$10, active=1,
+               color_photos=CASE WHEN photos_manual THEN color_photos ELSE $11 END WHERE id=$1""",
+            row["id"], category, name, description, price_rub, price_cny, photo_url, sizes, colors, source, color_photos
+        )
+        return row["id"], False
+    pid = await con.fetchval(
+        """INSERT INTO products(category,name,description,price,price_cny,photo_id,photo_url,sizes,colors,source,active,album_id,color_photos)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12) RETURNING id""",
+        category, name, description, price_rub, price_cny, photo_id, photo_url, sizes, colors, source, album_id, color_photos
+    )
+    return pid, True
+
+
+ACC_RE = (r"\b(?:watch(?:es)?|belts?|bags?|backpacks?|wallets?|(?:sun)?glasses|caps?|hats?|beanies?|scarf|scarves|"
+          r"bracelets?|rings?|necklaces?|gloves?|keychains?)\b")
+TOP_RE = r"\b(?:hoodies?|jackets?|t[- ]?shirts?|tees?|shirts?|sweat\w*|sweaters?|coats?|vests?|pullovers?|longsleeves?|jerseys?)\b"
+LOWER_RE = r"\b(?:pants|shorts|jeans|trousers|joggers|socks?)\b"
+
+
+def fixed_category(name: str, category: str) -> str:
+    """Раздел для товара Yupoo, попавшего не туда из-за «WhatsApp»."""
+    if category == "Аксессуары":
+        if re.search(ACC_RE, name, re.I) and not shoe_model(name):
+            return category
+        if re.search(TOP_RE, name, re.I):
+            return "Верхняя одежда"
+        return "Нижняя одежда" if re.search(LOWER_RE, name, re.I) else "Обувь"
+    if (category == "Верхняя одежда" and (shoe_model(name) or re.search(r"\b(?:sneakers?|shoes?|boots?)\b", name, re.I))
+            and not re.search(TOP_RE + "|" + LOWER_RE, name, re.I)):
+        return "Обувь"
+    return category
+
+
+async def fix_shoe_categories(con):
+    """Выполняется один раз."""
+    await con.execute("CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY)")
+    if await con.fetchval("SELECT 1 FROM migrations WHERE name='shoe_categories'"):
+        return
+    async with con.transaction():
+        rows = await con.fetch("SELECT id,name,category FROM products WHERE source='yupoo' AND NOT category_manual")
+        changes = []
+        for r in rows:
+            cat = fixed_category(r["name"], r["category"])
+            if cat != r["category"]:
+                name = re.sub(r"^(?:Accessory|Clothing) #", "Shoes #", r["name"]) if cat == "Обувь" else r["name"]
+                changes.append((r["id"], cat, name, parse_sizes_from_title(name, cat), f"{get_size_type(cat)}."))
+        await con.executemany("UPDATE products SET category=$2,name=$3,sizes=$4,description=$5 WHERE id=$1", changes)
+        await con.execute("INSERT INTO migrations(name) VALUES('shoe_categories')")
+    log.info(f"Перемещено товаров: {len(changes)}")
+
+
+async def init_db():
+    async with pool.acquire() as con:
+        await con.execute("""
+        CREATE TABLE IF NOT EXISTS users(user_id BIGINT PRIMARY KEY, username TEXT, first_name TEXT);
+        CREATE TABLE IF NOT EXISTS admins(user_id BIGINT PRIMARY KEY, username TEXT, added_by BIGINT, added_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS products(
+            id BIGSERIAL PRIMARY KEY, category TEXT NOT NULL, name TEXT NOT NULL,
+            description TEXT NOT NULL, price INTEGER NOT NULL, photo_id TEXT,
+            sizes TEXT NOT NULL, colors TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS favorites(user_id BIGINT NOT NULL, product_id BIGINT NOT NULL REFERENCES products(id) ON DELETE CASCADE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP::text, PRIMARY KEY(user_id, product_id));
+        CREATE TABLE IF NOT EXISTS cart_items(
+            id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            product_id BIGINT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+            size TEXT NOT NULL, color TEXT NOT NULL, selected INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS orders(
+            id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(user_id),
+            items TEXT NOT NULL, total INTEGER NOT NULL, full_name TEXT NOT NULL,
+            phone TEXT NOT NULL, address TEXT NOT NULL, comment TEXT,
+            receipt_file_id TEXT NOT NULL, receipt_type TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Новый', created_at TEXT NOT NULL
+        );
+        """)
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS photo_url TEXT;")
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS price_cny DOUBLE PRECISION DEFAULT 0;")
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'local';")
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS album_id TEXT;")
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS color_photos TEXT;")
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS category_manual BOOLEAN NOT NULL DEFAULT FALSE;")
+
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS title TEXT;")
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS fixed_eur DOUBLE PRECISION;")
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS photos_manual BOOLEAN NOT NULL DEFAULT FALSE;")
+        # UGG: фиксированная цена 190 €
+        await con.execute("UPDATE products SET fixed_eur=190 WHERE fixed_eur IS NULL AND (name ~* '\\yuggs?\\y' OR name ~* 'угг')")
+        await con.execute("DROP INDEX IF EXISTS idx_products_album_id;")
+        await con.execute("CREATE INDEX IF NOT EXISTS idx_products_album_id ON products(album_id);")
+        await con.execute("DELETE FROM products WHERE album_id LIKE 'hoodie:%';")
+        await con.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS postcode TEXT;")
+        await con.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS street TEXT;")
+
+        # Перераспределяем категории и размеры
+        await fix_shoe_categories(con)
+        rows = await con.fetch("SELECT id, name, category, sizes, category_manual FROM products WHERE source IS DISTINCT FROM 'yupoo'")
+        old_category_map = {
+            "Кроссовки": "Обувь",
+            "Куртки": "Верхняя одежда", "Бомберы": "Верхняя одежда", "Кофты": "Верхняя одежда",
+            "Свитшоты": "Верхняя одежда", "Лонгсливы": "Верхняя одежда", "Футболки": "Верхняя одежда",
+            "Штаны": "Нижняя одежда", "Джинсы": "Нижняя одежда", "Носки": "Нижняя одежда",
+        }
+        for r in rows:
+            if r["category_manual"]:
+                continue
+            new_cat = guess_category(r["name"])
+            # Для старых записей используем прежнюю подкатегорию как подсказку,
+            # если название товара слишком общее для автоматической классификации.
+            if new_cat == "Верхняя одежда" and r["category"] in old_category_map:
+                new_cat = old_category_map[r["category"]]
+            if new_cat != r["category"]:
+                await con.execute("UPDATE products SET category=$1 WHERE id=$2", new_cat, r["id"])
+        global ADMIN_IDS
+        ADMIN_IDS = {int(x["user_id"]) for x in await con.fetch("SELECT user_id FROM admins")}
+        if ADMIN_ID:
+            ADMIN_IDS.add(ADMIN_ID)
+        if ADMIN_USERNAME:
+            root_id = await con.fetchval("SELECT user_id FROM users WHERE lower(username)=$1 ORDER BY user_id LIMIT 1", ADMIN_USERNAME)
+            if root_id:
+                ADMIN_IDS.add(int(root_id))
+
+        existing = {r["name"] for r in await con.fetch("SELECT name FROM products WHERE source='local' OR source IS NULL")}
+        for item in DEMO_PRODUCTS:
+            if item[1] not in existing:
+                cny = round(item[3] / FX["RUB"], 1)
+                await con.execute(
+                    "INSERT INTO products(category,name,description,price,price_cny,sizes,colors,source) VALUES($1,$2,$3,$4,$5,$6,$7,'local')",
+                    item[0], item[1], item[2], item[3], cny, item[4], item[5]
+                )
+
+        cny = YUPOO_FIXED_CNY
+        rub = int(round(cny * FX["RUB"]))
+        colors_order = list(HOODIE_COLOR_PHOTOS.keys())
+        cover = HOODIE_COLOR_PHOTOS["Черный"][0] if "Черный" in HOODIE_COLOR_PHOTOS else HOODIE_COLOR_PHOTOS[colors_order[0]][0]
+        color_photos_json = json.dumps(HOODIE_COLOR_PHOTOS, ensure_ascii=False)
+        await upsert_product(
+            con, "Верхняя одежда", "Hoodie (5 colors)",
+            "Худи / кофта. Выбери цвет — фото переключатся. Замеры внутри карточки.",
+            rub, cny, cover, "S,M,L,XL,2XL,3XL", ",".join(colors_order),
+            "yupoo", "hoodie_main", color_photos=color_photos_json
+        )
+        log.info("DB init complete")
+
+
+async def save_user(user: types.User):
+    async with pool.acquire() as con:
+        await con.execute(
+            "INSERT INTO users(user_id,username,first_name) VALUES($1,$2,$3) ON CONFLICT(user_id) DO UPDATE SET username=EXCLUDED.username, first_name=EXCLUDED.first_name",
+            user.id, user.username or "", user.first_name or ""
+        )
+
+
+def is_admin(user: types.User) -> bool:
+    if not user:
+        return False
+    if int(user.id) in ADMIN_IDS:
+        return True
+    if ADMIN_ID and user.id == ADMIN_ID:
+        return True
+    uname = (user.username or "").lstrip("@").lower()
+    return bool(ADMIN_USERNAME and uname == ADMIN_USERNAME)
+
+
+def is_admin_data(data: dict) -> bool:
+    uid = int(data.get("user_id") or 0)
+    uname = (data.get("username") or "").lstrip("@").lower()
+    if uid in ADMIN_IDS:
+        return True
+    if ADMIN_ID and uid == ADMIN_ID:
+        return True
+    return bool(ADMIN_USERNAME and uname == ADMIN_USERNAME)
+
+
+def money(amount) -> str:
+    pb = price_bundle(int(amount or 0), 0)
+    return f"{pb['price_mdl']:g} MDL · ${pb['price_usd']:.2f} · €{pb['price_eur']:.2f}"
+
+
+def blue_btn(**kw):
+    b = InlineKeyboardButton(**kw)
+    b.values["style"] = "primary"
+    return b
+
+
+def menu_btn(text, emoji, key, premium, **kw):
+    b = blue_btn(text=text if premium else f"{emoji} {text}", **kw)
+    if premium:
+        b.values["icon_custom_emoji_id"] = EMOJI_IDS[key]
+    return b
+
+
+def main_kb(user: types.User, premium: bool = True):
+    rows = []
+    full_url = webapp_full_url()
+    if full_url.startswith("https://"):
+        rows.append([menu_btn("Открыть магазин", "🛍", "catalog", premium, web_app=WebAppInfo(url=full_url))])
+    rows.append([menu_btn("Отзывы", "💬", "reviews", premium, url=REVIEWS_URL),
+                 menu_btn("Техподдержка", "👤", "support", premium, url=SUPPORT_URL)])
+    if is_admin(user):
+        rows.append([menu_btn("Заказы", "📦", "orders", premium, callback_data="admin_orders"),
+                     blue_btn(text="➕ Добавить товар", callback_data="admin_add")])
+        rows.append([blue_btn(text="👥 Админы", callback_data="admin_list")])
+        rows.append([blue_btn(text="👤 Добавить администратора", callback_data="admin_add_user")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_rich(chat_id: int, text: str, user: types.User = None):
+    try:
+        await bot.send_message(chat_id, text, reply_markup=main_kb(user) if user else None)
+    except Exception as e:
+        log.warning(f"premium emoji: {type(e).__name__}")
+        await bot.send_message(chat_id, re.sub(r"</?tg-emoji[^>]*>", "", text),
+                               reply_markup=main_kb(user, premium=False) if user else None)
+
+
+def order_status_kb(order_id: int, current_status: str):
+    btns = []
+    for i, s in enumerate(STATUSES):
+        prefix = "● " if s == current_status else ""
+        btns.append(blue_btn(text=f"{prefix}{s}", callback_data=f"st:{order_id}:{i}"))
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append([blue_btn(text="🔄 Обновить карточку", callback_data=f"order:{order_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_order_text(row, items):
+    d = dict(row)
+    fields = [("👤 ФИО", "full_name"), ("📞 Телефон", "phone"), ("📮 Индекс", "postcode"),
+              ("🏙 Город / ПВЗ", "address"), ("🏠 Улица", "street"), ("📝 Комментарий", "comment")]
+    info = "\n".join(f"{t}: <code>{escape(str(d.get(k) or '—'))}</code>" for t, k in fields)
+    buyer = f"@{escape(d['username'])}" if d.get("username") else "нет username"
+    goods = []
+    for n, x in enumerate(items, 1):
+        links = []
+        app_url = x.get("link") or product_link(x.get("product_id"), x.get("color", ""))
+        if app_url:
+            links.append(f'<a href="{escape(app_url)}">В приложении</a>')
+        if x.get("yupoo"):
+            links.append(f'<a href="{escape(x["yupoo"])}">У поставщика</a>')
+        goods.append(f"<blockquote><b>{n}. {escape(x['name'])}</b>\nРазмер: <code>{escape(x['size'])}</code> · Цвет: {escape(x['color'])}\n"
+                     f"Цена: <b>{fmt_money(item_money(x))}</b>\n🔗 {' · '.join(links) or 'нет ссылки'}</blockquote>")
+    return (f"📦 <b>Заказ #{d['id']}</b>\n🔵 Статус: <b>{escape(d['status'])}</b>\n🗓 {d['created_at']}\n\n"
+            f"<blockquote>{info}</blockquote>\nПокупатель: {buyer} · <code>{d['user_id']}</code>\n\n"
+            f"🛍 <b>Товары ({len(items)})</b>\n" + "\n".join(goods) +
+            f"\n💰 <b>Итого: {fmt_money(order_totals(items))}</b>\n🚚 Срок: {ETA_TEXT}")
+
+
+class AddProduct(StatesGroup):
+    details = State()
+    photo = State()
+
+
+class AdminFindOrder(StatesGroup):
+    order_id = State()
+
+
+class AddAdmin(StatesGroup):
+    username = State()
+    code = State()
+
+
+@dp.errors_handler()
+async def global_errors_handler(update, exception):
+    log.exception(f"Handler error: {exception}")
+    return True
+
+
+@dp.message_handler(commands=["start"], state="*")
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.finish()
+    await save_user(message.from_user)
+    await send_rich(message.chat.id, "Добро пожаловать в <b>Trendystoremd</b> 💙\n\n" + HELP_TEXT, message.from_user)
+
+
+@dp.message_handler(commands=["id"])
+async def cmd_id(message: types.Message):
+    await message.answer(f"Ваш ID: <code>{message.from_user.id}</code>")
+
+
+@dp.message_handler(commands=["cancel"], state="*")
+async def cmd_cancel(message: types.Message, state: FSMContext):
+    await state.finish()
+    await send_rich(message.chat.id, "Отменено.", message.from_user)
+
+
+@dp.callback_query_handler(lambda c: c.data == "home", state="*")
+async def cb_home(call: types.CallbackQuery, state: FSMContext):
+    await state.finish()
+    await call.answer()
+    await send_rich(call.message.chat.id, "Меню:", call.from_user)
+
+
+async def send_admin_orders_menu(message: types.Message):
+    async with pool.acquire() as con:
+        rows = await con.fetch("SELECT id,total,status,full_name FROM orders ORDER BY id DESC LIMIT 8")
+    if not rows:
+        await message.answer("Заказов пока нет.")
+        return
+    btns = [[blue_btn(text=f"Заказ #{r['id']}", callback_data=f"order:{r['id']}")] for r in rows]
+    btns.append([blue_btn(text="🔎 Ввести номер заказа", callback_data="admin_find_order")])
+    btns.append([blue_btn(text="🔄 Обновить список", callback_data="admin_orders")])
+    await message.answer("📦 <b>Последние заказы</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
+
+
+@dp.message_handler(commands=["orders"])
+async def cmd_orders(message: types.Message):
+    if is_admin(message.from_user):
+        await send_admin_orders_menu(message)
+
+
+@dp.callback_query_handler(lambda c: c.data == "admin_orders")
+async def cb_admin_orders(call: types.CallbackQuery):
+    if not is_admin(call.from_user):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    await call.answer()
+    await send_admin_orders_menu(call.message)
+
+
+@dp.callback_query_handler(lambda c: c.data == "admin_find_order")
+async def cb_admin_find_order(call: types.CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user):
+        return
+    await state.set_state(AdminFindOrder.order_id)
+    await call.answer()
+    await call.message.answer("Введите номер заказа:")
+
+
+@dp.message_handler(state=AdminFindOrder.order_id)
+async def step_find_order(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user):
+        await state.finish()
+        return
+    text = getattr(message, "text", "") or ""
+    text = text.strip().lstrip("#")
+    if not text.isdigit():
+        await message.answer("Нужно число.")
+        return
+    async with pool.acquire() as con:
+        row = await con.fetchrow(ORDER_SQL, int(text))
+    if not row:
+        await message.answer("Не найден.")
+        return
+    await state.finish()
+    await send_order_card(message.chat.id, row)
+
+
+def fits_caption(html_text: str) -> bool:
+    plain = unescape(re.sub(r"<[^>]+>", "", html_text))
+    return len(plain.encode("utf-16-le")) // 2 <= 1024
+
+
+async def send_order_card(chat_id: int, row, receipt_msg_id: int = None):
+    text = format_order_text(row, json.loads(row["items"]))
+    kb = order_status_kb(row["id"], row["status"])
+    try:
+        if receipt_msg_id:
+            if fits_caption(text):
+                await bot.edit_message_caption(chat_id, receipt_msg_id, caption=text, reply_markup=kb)
+                return
+        elif row["receipt_file_id"]:
+            send = bot.send_photo if row["receipt_type"] == "photo" else bot.send_document
+            if fits_caption(text):
+                await send(chat_id, row["receipt_file_id"], caption=text, reply_markup=kb)
+                return
+            msg = await send(chat_id, row["receipt_file_id"], caption=f"🧾 Чек к заказу #{row['id']}")
+            receipt_msg_id = msg.message_id
+    except Exception:
+        log.exception("receipt")
+    # слишком длинный заказ для подписи: отдельным ответом на чек
+    await bot.send_message(chat_id, text, reply_markup=kb, reply_to_message_id=receipt_msg_id,
+                           allow_sending_without_reply=True, disable_web_page_preview=True)
+
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("order:"))
+async def cb_order_detail(call: types.CallbackQuery):
+    if not is_admin(call.from_user):
+        return
+    oid = int(call.data.split(":")[1])
+    async with pool.acquire() as con:
+        row = await con.fetchrow(ORDER_SQL, oid)
+    await call.answer()
+    if row:
+        await send_order_card(call.from_user.id, row)
+
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("st:"))
+async def cb_change_status(call: types.CallbackQuery):
+    if not is_admin(call.from_user):
+        return
+    _, oid_txt, idx_txt = call.data.split(":")
+    oid, idx = int(oid_txt), int(idx_txt)
+    if not 0 <= idx < len(STATUSES):
+        return
+    status = STATUSES[idx]
+    async with pool.acquire() as con:
+        row = await con.fetchrow(ORDER_SQL, oid)
+        if not row:
+            return
+        if row["status"] == status:
+            await call.answer("Этот статус уже стоит")
+            return
+        await con.execute("UPDATE orders SET status=$1 WHERE id=$2", status, oid)
+        row = await con.fetchrow(ORDER_SQL, oid)
+    await call.answer(f"Статус: {status}")
+    text = format_order_text(row, json.loads(row["items"]))
+    kb = order_status_kb(oid, status)
+    try:
+        if call.message.caption is not None:
+            await call.message.edit_caption(caption=text, reply_markup=kb)
+        else:
+            await call.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+    except Exception:
+        await send_order_card(call.from_user.id, row)
+    try:
+        await bot.send_message(row["user_id"], f"🔔 Заказ #{oid}: статус изменён на <b>{status}</b>.")
+    except Exception:
+        pass
+
+
+@dp.callback_query_handler(lambda c: c.data == "admin_list")
+async def cb_admin_list(call: types.CallbackQuery):
+    if not is_admin(call.from_user):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    async with pool.acquire() as con:
+        rows = await con.fetch("SELECT user_id, username FROM admins ORDER BY added_at ASC")
+        root_id = ADMIN_ID or await con.fetchval("SELECT user_id FROM users WHERE lower(username)=$1 ORDER BY user_id LIMIT 1", ADMIN_USERNAME)
+    lines = []
+    if root_id:
+        async with pool.acquire() as con:
+            root_uname = await con.fetchval("SELECT username FROM users WHERE user_id=$1", int(root_id))
+        lines.append(f"• Основной администратор: @{escape(root_uname or 'без_username')} (<code>{int(root_id)}</code>)")
+    seen = set()
+    for row in rows:
+        uid = int(row["user_id"])
+        if uid in seen or (root_id and uid == int(root_id)):
+            continue
+        seen.add(uid)
+        uname = (row["username"] or "").strip()
+        lines.append(f"• @{escape(uname) if uname else 'без_username'} (<code>{uid}</code>)")
+    await call.message.answer("<b>Администраторы магазина</b>\n" + ("\n".join(lines) if lines else "Список пока пуст."))
+    await call.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data == "admin_add_user")
+async def cb_admin_add_user(call: types.CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    await state.finish()
+    await state.set_state(AddAdmin.username)
+    await call.answer()
+    await call.message.answer(
+        "Отправьте @username человека, которого нужно назначить администратором.\n"
+        "Важно: человек должен заранее открыть бота и нажать /start, иначе Telegram не даст определить его ID по username."
+    )
+
+
+@dp.message_handler(state=AddAdmin.username)
+async def step_add_admin_username(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user):
+        await state.finish()
+        return
+    username = (message.text or "").strip().lstrip("@").lower()
+    if not re.fullmatch(r"[a-z0-9_]{5,32}", username):
+        await message.answer("Укажите корректный Telegram username, например @username.")
+        return
+    async with pool.acquire() as con:
+        target = await con.fetchrow(
+            "SELECT user_id, username, first_name FROM users WHERE lower(username)=$1 ORDER BY user_id LIMIT 1",
+            username
+        )
+        existing = await con.fetchval("SELECT 1 FROM admins WHERE lower(username)=$1", username)
+    if not target:
+        await message.answer("Не нашёл этого пользователя. Пусть он сначала откроет бота и нажмёт /start, затем повторите.")
+        return
+    if int(target["user_id"]) == int(message.from_user.id):
+        await message.answer("Вы уже администратор.")
+        return
+    if existing:
+        await message.answer("Этот пользователь уже является администратором.")
+        await state.finish()
+        return
+    await state.update_data(target_id=int(target["user_id"]), target_username=username)
+    await state.set_state(AddAdmin.code)
+    await message.answer("Введите код подтверждения для назначения администратора:")
+
+
+@dp.message_handler(state=AddAdmin.code)
+async def step_add_admin_code(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user):
+        await state.finish()
+        return
+    supplied = (message.text or "").strip()
+    if not hmac.compare_digest(supplied, ADMIN_ADD_CODE):
+        data = await state.get_data()
+        attempts = int(data.get("attempts", 0)) + 1
+        if attempts >= 3:
+            await state.finish()
+            await message.answer("Неверный код. Попытки исчерпаны, начните добавление заново.")
+        else:
+            await state.update_data(attempts=attempts)
+            await message.answer(f"Неверный код. Осталось попыток: {3-attempts}.")
+        return
+    data = await state.get_data()
+    target_id = int(data["target_id"])
+    username = data["target_username"]
+    async with pool.acquire() as con:
+        await con.execute(
+            "INSERT INTO admins(user_id, username, added_by, added_at) VALUES($1,$2,$3,$4) ON CONFLICT(user_id) DO NOTHING",
+            target_id, username, int(message.from_user.id), datetime.now(MD_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        )
+    ADMIN_IDS.add(target_id)
+    await state.finish()
+    await send_rich(message.chat.id, f"✅ @{escape(username)} назначен администратором. Его Telegram ID сохранён автоматически.", message.from_user)
+    try:
+        await bot.send_message(target_id, "Вам выданы права администратора магазина. Нажмите /start, чтобы открыть меню администратора.")
+    except Exception:
+        pass
+
+
+@dp.callback_query_handler(lambda c: c.data == "admin_add")
+async def cb_admin_add(call: types.CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user):
+        return
+    await state.set_state(AddProduct.details)
+    await call.answer()
+    await call.message.answer("Отправьте: <code>Категория | Название (English) | Описание | Цена MDL | Размеры | Цвета</code>\nИли кинь ссылку на альбом / категорию Yupoo.")
+
+
+@dp.message_handler(state=AddProduct.details)
+async def step_add_details(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user):
+        await state.finish()
+        return
+    if await process_yupoo_message(message):
+        await state.finish()
+        return
+    parts = [x.strip() for x in (message.text or "").split("|")]
+    if len(parts) != 6:
+        await message.answer("Нужно ровно 6 полей через | (или ссылку Yupoo).")
+        return
+    category, name, desc, price, sizes, colors = parts
+    if category not in CATEGORIES or not re.fullmatch(r"\d+(?:[.,]\d{1,2})?", price) or float(price.replace(",", ".")) <= 0:
+        await message.answer("Проверьте раздел и цену в MDL.")
+        return
+    await state.update_data(category=category, name=name, description=desc, price=int(round(float(price.replace(",", ".")) / max(FX.get("MDL", 2.45), 0.0001) * FX.get("RUB", 11.9))), sizes=sizes, colors=colors)
+    await state.set_state(AddProduct.photo)
+    await message.answer("Отправьте фото или /skipphoto.")
+
+
+@dp.message_handler(commands=["skipphoto"], state=AddProduct.photo)
+async def step_skip_photo(message: types.Message, state: FSMContext):
+    await save_new_product(message, state, None)
+
+
+@dp.message_handler(state=AddProduct.photo, content_types=types.ContentType.PHOTO)
+async def step_product_photo(message: types.Message, state: FSMContext):
+    await save_new_product(message, state, message.photo[-1].file_id)
+
+
+async def save_new_product(message: types.Message, state: FSMContext, photo_id):
+    data = await state.get_data()
+    cny = round(data["price"] / max(FX.get("RUB", 11.9), 0.0001), 2)
+    async with pool.acquire() as con:
+        pid = await con.fetchval(
+            "INSERT INTO products(category,name,description,price,price_cny,photo_id,sizes,colors,source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'local') RETURNING id",
+            data["category"], data["name"], data["description"], data["price"], cny, photo_id, data["sizes"], data["colors"]
+        )
+    await state.finish()
+    await message.answer(f"✅ Товар добавлен (ID: {pid})")
+
+
+async def finalize_media_group(mg_id: str, user_id: int):
+    await asyncio.sleep(2.5)
+    data = MEDIA_GROUPS.pop(mg_id, None)
+    if not data or not data["photos"]:
+        return
+    title = data.get("caption") or "Product from photo"
+    price_cny, sizes, cat, clean_name = parse_price_sizes_cat(title, mg_id[:6])
+    rub = int(round(price_cny * FX["RUB"]))
+    photos = [f"tg:{fid}" for fid in data["photos"][:5]]
+    cp = json.dumps({"Стандарт": photos}, ensure_ascii=False)
+    try:
+        async with pool.acquire() as con:
+            await upsert_product(
+                con, cat, clean_name, f"Импорт из Telegram.", rub, price_cny,
+                photos[0], sizes, "Стандарт", "yupoo", f"tg_album:{mg_id}", color_photos=cp
+            )
+        await bot.send_message(user_id, f"✅ Альбом добавлен: <b>{escape(clean_name[:80])}</b>\nФото: <b>{len(photos)}</b> | Цена: <b>{price_cny:g}¥</b> | Размер: <b>{sizes}</b>")
+    except Exception as e:
+        log.exception(f"finalize_media_group: {e}")
+        await bot.send_message(user_id, f"⚠️ Ошибка сохранения альбома: {e}")
+
+
+@dp.message_handler(content_types=types.ContentType.PHOTO, state="*")
+async def admin_media_group_photos(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user):
+        return
+    if await state.get_state():
+        return
+    mg = getattr(message, "media_group_id", None)
+    if not mg:
+        return
+    cap = getattr(message, "caption", "") or ""
+    if mg not in MEDIA_GROUPS:
+        MEDIA_GROUPS[mg] = {"photos": [], "caption": cap}
+        asyncio.create_task(finalize_media_group(mg, message.from_user.id))
+    MEDIA_GROUPS[mg]["photos"].append(message.photo[-1].file_id)
+    if cap and not MEDIA_GROUPS[mg]["caption"]:
+        MEDIA_GROUPS[mg]["caption"] = cap
+
+
+async def sync_album_list_page(url: str, message: types.Message, sub: str, category_hint: str = ""):
+    """Открывает страницу категории/коллекции и добавляет каждый альбом отдельным товаром."""
+    html, _, _ = await fetch_text_parallel(url)
+    if not html:
+        await message.reply("⚠️ Не удалось загрузить страницу.")
+        return
+
+    albums = extract_category_albums(html)
+    if not albums:
+        await message.reply("⚠️ На странице не найдено альбомов.")
+        return
+
+    await message.reply(f"⏳ Нашёл товаров/альбомов: <b>{len(albums)}</b>. Обрабатываю каждый...")
+
+    added = 0
+    updated = 0
+    errors = 0
+
+    for alb in albums:
+        res = await import_album(alb, sub, category_hint)
+        if res == "added":
+            added += 1
+        elif res == "updated":
+            updated += 1
+        else:
+            errors += 1
+
+    await message.reply(
+        f"✅ Готово.\nДобавлено товаров: <b>{added}</b>\nОбновлено: <b>{updated}</b>\nОшибок: <b>{errors}</b>"
+    )
+
+
+async def import_album(alb: dict, sub: str, category_hint: str = "", strict: bool = False) -> str:
+    """Один альбом = товар: первые 5 фото. strict: без фото не создаём, чтобы повторить позже."""
+    aid = alb["album_id"]
+    alb_title = alb["name"] or ""
+    alb_html, _, _ = await fetch_text_parallel(f"https://{sub}.x.yupoo.com/albums/{aid}")
+    photos = extract_all_album_photos(alb_html) if alb_html else []
+    if alb_html and not alb_title:
+        t2, _ = extract_album_page_info(alb_html, aid, sub)
+        alb_title = t2
+    if not photos and alb["cover_url"] and not strict:
+        photos = [alb["cover_url"]]
+    if not photos:
+        return "error"
+
+    # Для каждого товара из Yupoo-коллекции сохраняем только первые 5 фото.
+    # Это ускоряет импорт больших коллекций и уменьшает размер каталога.
+    photos = photos[:5]
+
+    price_cny, sizes, cat, clean_name = parse_price_sizes_cat(alb_title, aid)
+    # Название модели иногда не содержит тип товара (например, GATs),
+    # поэтому используем категорию самой Yupoo-коллекции как fallback.
+    if cat == "Верхняя одежда" and category_hint in CATEGORIES and category_hint != "Верхняя одежда":
+        cat = category_hint
+        sizes = parse_sizes_from_title(alb_title, cat)
+    rub = int(round(price_cny * FX["RUB"]))
+
+    if len(photos) > 1:
+        groups = await group_photos_by_color(photos)
+    else:
+        groups = {"Стандарт": photos}
+
+    cp = json.dumps(groups, ensure_ascii=False)
+    cover = next(iter(groups.values()))[0]
+    colors_str = ",".join(groups.keys()) or "Стандарт"
+
+    try:
+        async with pool.acquire() as con:
+            pid, ins = await upsert_product(
+                con, cat, clean_name, f"{get_size_type(cat)}.",
+                rub, price_cny, cover, sizes, colors_str, "yupoo",
+                f"yupoo_album:{aid}", color_photos=cp
+            )
+        if pid:
+            return "added" if ins else "updated"
+    except Exception as e:
+        log.warning(f"import_album {aid}: {e}")
+    return "error"
+
+
+async def list_all_albums(url: str, quick: bool = False):
+    """Все альбомы списка со всех страниц и заголовок первой страницы."""
+    found, title = {}, ""
+    for page in range(1, 301):
+        html, _, _ = await fetch_text_parallel(url + ("&" if "?" in url else "?") + f"page={page}")
+        if page == 1:
+            tm = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
+            title = tm.group(1) if tm else ""
+        new = [a for a in extract_category_albums(html or "") if a["album_id"] not in found]
+        if not new:
+            break
+        found.update({a["album_id"]: a for a in new})
+        # quick: не запрашиваем следующую страницу, если ссылки на неё нет
+        if quick and not re.search(rf"[?&;]page={page + 1}(?!\d)", html):
+            break
+    return list(found.values()), title
+
+
+store_imports = set()
+
+
+async def import_store(store_url: str, message: types.Message, sub: str):
+    """Обходит все категории магазина и добавляет товары, которых ещё нет в базе."""
+    try:
+        html = ""
+        for path in ("/categories", "/albums"):
+            page, _, _ = await fetch_text_parallel(store_url + path)
+            html += page or ""
+        cats = list(dict.fromkeys(re.findall(r"/categories/(\d+)", html)))
+        status = await message.reply(f"⏳ Категорий найдено: {len(cats)}. Собираю список товаров...")
+        async with pool.acquire() as con:
+            rows = await con.fetch("SELECT album_id FROM products WHERE album_id LIKE 'yupoo_album:%'")
+        seen = {r["album_id"].split(":")[1] for r in rows}
+        stats = {"added": 0, "updated": 0, "error": 0}
+        sem = asyncio.Semaphore(4)
+        done, last = 0, 0.0
+
+        failed = []
+
+        async def one(alb, hint, retry=True):
+            async with sem:
+                try:
+                    res = await import_album(alb, sub, hint, strict=True)
+                except Exception as e:
+                    log.warning(f"import_store {alb['album_id']}: {e}")
+                    res = "error"
+            if res == "error" and retry:
+                failed.append((alb, hint))
+                return
+            stats[res] += 1
+
+        async def category(url):
+            nonlocal done, last
+            try:
+                quick = "/categories/" in url
+                items, title = await list_all_albums(url, quick)
+                hint = guess_category(title) if quick else ""
+                todo = [a for a in items if a["album_id"] not in seen]
+                seen.update(a["album_id"] for a in todo)
+                await asyncio.gather(*(one(a, hint) for a in todo))
+            except Exception as e:
+                log.warning(f"import_store {url}: {e}")
+            done += 1
+            if time.monotonic() - last > 20:
+                last = time.monotonic()
+                try:
+                    await status.edit_text(f"⏳ Категории: {done} из {len(cats)}. "
+                                           f"Добавлено товаров: {stats['added']}, ошибок: {stats['error']}")
+                except Exception:
+                    pass
+
+        # пачками по 4 категории: товары добавляются сразу
+        urls = [f"{store_url}/categories/{c}" for c in cats]
+        for i in range(0, len(urls), 4):
+            await asyncio.gather(*(category(u) for u in urls[i:i + 4]))
+        # в конце общий список: товары без категории
+        await category(f"{store_url}/albums")
+        if failed:
+            await asyncio.sleep(60)
+            await asyncio.gather(*(one(a, h, retry=False) for a, h in failed))
+        await message.reply(f"✅ Импорт окончен. Добавлено: {stats['added']}, ошибок: {stats['error']}.\n"
+                            "Чтобы добрать пропущенное, отправьте ту же команду ещё раз.")
+    except Exception as e:
+        log.exception("import_store")
+        await message.reply(f"⚠️ Импорт прерван: {escape(str(e))}")
+    finally:
+        store_imports.discard(sub)
+
+
+def ordered_album_photos(html: str):
+    """Фото альбома в порядке страницы, без повторов одного снимка в разных размерах."""
+    found = re.findall(r'data-origin-src\s*=\s*["\']([^"\']+)', html or "", re.I)
+    urls = [normalize_img(u) for u in found if "photo.yupoo.com/" in u] or extract_all_album_photos(html)
+    unique = {}
+    for u in urls:
+        unique.setdefault(u.split("?")[0].rsplit("/", 1)[0], u)
+    return list(unique.values())
+
+
+def photo_key(u: str) -> str:
+    return u.split("?")[0].rsplit("/", 1)[0] if u.startswith("http") else u
+
+
+def new_photos(photos, seen):
+    """Фото, которых ещё нет в карточке. Первое берём, только если других нет."""
+    fresh = lambda arr: [u for u in arr if photo_key(u) not in seen]
+    return fresh(photos[1:]) or fresh(photos[:1])
+
+
+async def append_photos(pid: int, color: str, urls: list, limit: int) -> int:
+    async with pool.acquire() as con, con.transaction():
+        row = await con.fetchrow("SELECT photo_url, color_photos FROM products WHERE id=$1 FOR UPDATE", pid)
+        if not row:
+            return 0
+        cp = json.loads(row["color_photos"] or "{}")
+        if not any(cp.values()):
+            cp = {"Стандарт": [row["photo_url"]] if row["photo_url"] else []}
+        key = color if color in cp else next(iter(cp))
+        seen = {photo_key(u) for arr in cp.values() for u in arr}
+        extra = new_photos(urls, seen) if len(urls) > 1 else [u for u in urls if photo_key(u) not in seen]
+        extra = extra[:max(0, limit - len(cp[key]))]
+        if extra:
+            cp[key] += extra
+            cover = row["photo_url"] or cp[key][0]
+            await con.execute("UPDATE products SET color_photos=$1, photo_url=$2, colors=$3, photos_manual=TRUE WHERE id=$4",
+                              json.dumps(cp, ensure_ascii=False), cover, ",".join(cp), pid)
+        return len(extra)
+
+
+async def add_album_photos(url: str, message: types.Message, sub: str):
+    """Только дополняет фото уже существующих товаров (до 5). Новые товары не создаёт."""
+    await message.reply("⏳ Смотрю альбом и добавляю фото к существующим товарам...")
+    url = re.sub(r"([?&])page=\d+&?", r"\1", url.split("#")[0]).rstrip("?&")
+    album_ids = set()
+    single = re.search(r"/albums/(\d+)", url)
+    if single:
+        album_ids.add(single.group(1))
+    elif re.fullmatch(r"https?://[a-zA-Z0-9\-]+\.x\.yupoo\.com/?", url):
+        url = url.rstrip("/") + "/albums"
+    for page in range(1, 1 if single else 301):
+        html, _, _ = await fetch_text_parallel(f"{url}{'&' if '?' in url else '?'}page={page}")
+        new = {a["album_id"] for a in extract_category_albums(html)} - album_ids
+        if not new:
+            break
+        album_ids |= new
+    if not album_ids:
+        await message.reply("⚠️ Не удалось загрузить альбом.")
+        return
+
+    async with pool.acquire() as con:
+        rows = await con.fetch("SELECT id, name, album_id, photo_url, color_photos FROM products WHERE album_id LIKE 'yupoo_album:%'")
+    by_album = {}
+    for r in rows:
+        parts = r["album_id"].split(":")
+        if parts[1] in album_ids:
+            by_album.setdefault(parts[1], []).append((r, int(parts[2]) if len(parts) > 2 else None))
+
+    updated = skipped = errors = 0
+    limit = asyncio.Semaphore(4)
+
+    async def handle(aid, items):
+        nonlocal updated, skipped, errors
+        try:
+            async with limit:
+                html, _, _ = await fetch_text_parallel(f"https://{sub}.x.yupoo.com/albums/{aid}?uid=1")
+            photos = ordered_album_photos(html)
+            if not photos:
+                raise ValueError("фото не загрузились")
+            # помечаем футболки среди «Clothing», чтобы объединить их в одну карточку
+            if re.search(TSHIRT_RE, extract_album_page_info(html, aid, sub)[0], re.I):
+                for r, idx in items:
+                    if idx is None and r["name"].startswith("Clothing"):
+                        async with pool.acquire() as con:
+                            await con.execute("UPDATE products SET description='T-Shirt' WHERE id=$1", r["id"])
+            # в альбоме с несколькими товарами у каждого своя часть фото
+            count = max((i for _, i in items if i is not None), default=0) + 1
+            chunk = len(photos) // count
+            for r, idx in items:
+                own = photos if idx is None else photos[idx * chunk:(idx + 1) * chunk]
+                try:
+                    cp = json.loads(r["color_photos"] or "{}")
+                except Exception:
+                    cp = {}
+                key = next((k for k, v in cp.items() if v), "Стандарт")
+                if not cp.get(key):
+                    cp[key] = [r["photo_url"]] if r["photo_url"] else []
+                have = [u for arr in cp.values() for u in arr]
+                seen = {u.split("?")[0].rsplit("/", 1)[0] for u in have}
+                extra = new_photos(own, seen)[:max(0, 5 - len(have))]
+                if not extra:
+                    skipped += 1
+                    continue
+                cp[key] += extra
+                async with pool.acquire() as con:
+                    await con.execute("UPDATE products SET color_photos=$1, photos_manual=TRUE WHERE id=$2",
+                                      json.dumps(cp, ensure_ascii=False), r["id"])
+                updated += 1
+        except Exception as e:
+            log.warning(f"add_album_photos {aid}: {e}")
+            errors += 1
+
+    await asyncio.gather(*(handle(a, i) for a, i in by_album.items()))
+    if not by_album:
+        await message.reply("⚠️ Ни один товар не связан с этим альбомом. Откройте карточку товара в приложении "
+                            "и вставьте эту ссылку в блоке «Админ»: фото добавятся именно к нему.")
+        return
+    await message.reply(
+        f"✅ Готово.\nАльбомов на сайте: <b>{len(album_ids)}</b>\nДобавлены фото товарам: <b>{updated}</b>\n"
+        f"Без изменений: <b>{skipped}</b>\nОшибок: <b>{errors}</b>"
+    )
+
+
+async def process_album_url(url: str, sub: str, aid: str, message: types.Message, title: str, tg_img: str):
+    """Обрабатывает один альбом. Если внутри несколько товаров — делит на отдельные."""
+    html, _, _ = await fetch_text_parallel(url)
+    photos = extract_all_album_photos(html) if html else []
+    page_title = title or ""
+    if html and not page_title:
+        tm = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+        if tm:
+            page_title = re.sub(r"<[^>]+>", "", tm.group(1)).strip()
+    if html and not photos:
+        _, og_img = extract_album_page_info(html, aid, sub)
+        if og_img:
+            photos = [og_img]
+    if tg_img and not photos:
+        photos = [tg_img]
+
+    if not photos:
+        await message.reply("⚠️ В альбоме не найдено фото.")
+        return
+
+    # Проверяем, есть ли в альбоме несколько разных товаров (разделены + / ; / \n или разными моделями)
+    raw_title = page_title or title
+    parts = [p.strip() for p in re.split(r"\s*[+;\n]\s*", raw_title) if p.strip()]
+
+    # Также если в названии есть явно несколько диапазонов размеров или моделей через " | "
+    if len(parts) <= 1 and " | " in raw_title:
+        pipe_parts = [p.strip() for p in raw_title.split(" | ") if p.strip()]
+        meta_words = ("album", "yolo", "supplier", "whatsapp", "catalog")
+        cleaned_pipe = [p for p in pipe_parts if not any(w in p.lower() for w in meta_words) and not p.isdigit()]
+        # Если каждый кусок содержит цену или размер/модель — считаем несколькими товарами
+        if len(cleaned_pipe) > 1 and sum(1 for p in cleaned_pipe if re.search(r"\d+\s*(?:Y|¥|元)", p, re.I) or re.search(r"\d{2}\s*[-–—]\s*\d{2}", p)) >= 2:
+            parts = cleaned_pipe
+
+    is_multi = len(parts) > 1
+
+    if is_multi and len(photos) >= len(parts):
+        chunk = max(1, len(photos) // len(parts))
+        added = 0
+        for idx, part in enumerate(parts):
+            sub_photos = photos[idx * chunk:(idx + 1) * chunk] if idx < len(parts) - 1 else photos[idx * chunk:]
+            if not sub_photos:
+                continue
+            # Не более 5 первых фотографий на отдельный товар.
+            sub_photos = sub_photos[:5]
+            p_cny, p_sizes, p_cat, p_name = parse_price_sizes_cat(part, f"{aid}_{idx}")
+            p_rub = int(round(p_cny * FX["RUB"]))
+            groups = await group_photos_by_color(sub_photos) if len(sub_photos) > 1 else {"Стандарт": sub_photos}
+            cp = json.dumps(groups, ensure_ascii=False)
+            cover = next(iter(groups.values()))[0]
+            colors_str = ",".join(groups.keys()) or "Стандарт"
+            async with pool.acquire() as con:
+                await upsert_product(
+                    con, p_cat, p_name, f"{get_size_type(p_cat)}.", p_rub, p_cny,
+                    cover, p_sizes, colors_str, "yupoo", f"yupoo_album:{aid}:{idx}", color_photos=cp
+                )
+            added += 1
+        await message.reply(f"✅ В альбоме найдено несколько товаров. Добавлено: <b>{added}</b>")
+        return
+
+    # Обычный один товар из альбома: берём только первые 5 фото.
+    photos = photos[:5]
+    price_cny, sizes, cat, clean_name = parse_price_sizes_cat(page_title or title, aid)
+    rub = int(round(price_cny * FX["RUB"]))
+
+    if len(photos) > 1:
+        await message.reply("⏳ Анализирую цвета и группирую фото...")
+        groups = await group_photos_by_color(photos)
+    else:
+        groups = {"Стандарт": photos}
+
+    cp = json.dumps(groups, ensure_ascii=False)
+    cover = next(iter(groups.values()))[0]
+    colors_str = ",".join(groups.keys()) or "Стандарт"
+
+    async with pool.acquire() as con:
+        await upsert_product(
+            con, cat, clean_name, f"Выбери цвет. {get_size_type(cat)}.", rub, price_cny,
+            cover, sizes, colors_str, "yupoo", f"yupoo_album:{aid}", color_photos=cp
+        )
+    total_photos = sum(len(v) for v in groups.values())
+    color_list = ", ".join(f"{k} ({len(v)})" for k, v in groups.items())
+    await message.reply(
+        f"✅ Добавлен 1 товар: <b>{escape(clean_name[:80])}</b>\n"
+        f"Категория: <b>{cat}</b> | Размер: <b>{sizes}</b> ({get_size_type(cat)})\n"
+        f"Фото: <b>{total_photos}</b> | Цена: <b>{price_cny:g}¥</b>\n"
+        f"Цвета: {escape(color_list)}"
+    )
+
+
+async def process_yupoo_message(message: types.Message):
+    try:
+        text = getattr(message, "text", "") or ""
+        url = ""
+        wp = getattr(message, "web_page", None)
+        if wp and getattr(wp, "url", None):
+            url = wp.url
+        elif getattr(message, "entities", None):
+            for ent in message.entities or []:
+                if getattr(ent, "type", "") in ("url", "text_link"):
+                    url = getattr(ent, "url", None) or text[ent.offset:ent.offset + ent.length]
+                    break
+        if not url:
+            m_url = re.search(r"https?://\S*yupoo\.com\S*", text, re.I)
+            if m_url:
+                url = m_url.group(0)
+        if "yupoo.com" not in url or not is_admin(message.from_user):
+            return False
+
+        m_sub = re.search(r"https?://([a-zA-Z0-9\-]+)\.x\.yupoo\.com", url)
+        sub = m_sub.group(1) if m_sub else "tg"
+        title, tg_img = get_webpage_img_and_title(message)
+
+        # Обычная ссылка только добавляет фото. Новые товары: /import <ссылка>
+        if not text.startswith("/import"):
+            await add_album_photos(url, message, sub)
+            return True
+
+        # Yupoo collection is a LIST of albums, not a single album/product.
+        if "/collections/" in url:
+            collection_html, _, _ = await fetch_text_parallel(url)
+            collection_title = ""
+            if collection_html:
+                tm = re.search(r"<title[^>]*>(.*?)</title>", collection_html, re.I | re.S)
+                if tm:
+                    collection_title = re.sub(r"<[^>]+>", " ", tm.group(1))
+            hint = guess_category(collection_title)
+            await sync_album_list_page(url, message, sub, hint)
+            return True
+
+        # Список всех альбомов
+        if re.search(r"/albums/?(\?|$)", url):
+            await sync_album_list_page(url, message, sub)
+            return True
+
+        if "/categories/" in url:
+            await sync_album_list_page(url, message, sub)
+            return True
+
+        # Весь магазин: все категории, в фоне
+        if re.fullmatch(r"https?://[a-zA-Z0-9\-]+\.x\.yupoo\.com/?(\?.*)?", url):
+            if sub in store_imports:
+                await message.reply("⏳ Импорт этого магазина уже идёт.")
+            else:
+                store_imports.add(sub)
+                asyncio.create_task(import_store(f"https://{sub}.x.yupoo.com", message, sub))
+            return True
+
+        # Одиночный альбом
+        m_aid = re.search(r"/albums/(\d+)", url) or re.search(r"(\d{5,})", url)
+        if m_aid:
+            aid = m_aid.group(1)
+            await process_album_url(url, sub, aid, message, title, tg_img)
+            return True
+
+        await message.reply("⚠️ Не удалось распознать ссылку Yupoo.")
+        return True
+    except Exception as e:
+        log.exception(f"process_yupoo_message: {e}")
+        try:
+            await message.reply(f"⚠️ Ошибка при добавлении ссылки: {escape(str(e))}")
+        except Exception:
+            pass
+        return True
+
+
+@dp.message_handler(content_types=types.ContentType.TEXT, state="*")
+async def handle_yupoo_links(message: types.Message, state: FSMContext):
+    if await state.get_state():
+        return
+    await process_yupoo_message(message)
+
+
+# ==================== MINI APP HTML ====================
+MINI_APP_HTML = r"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Trendystoremd</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root { --bg:#0b0b0e; --surface:#141418; --surface-2:#1c1c22; --border:#272730; --text:#f5f5f7; --muted:#8e8e98; --red:#2563eb; --red-soft:rgba(37,99,235,0.14); }
+  * { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+  body { background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; padding-bottom:30px; min-height:100vh; }
+  button,input,textarea { font-family:inherit; }
+  .top { position:sticky; top:0; z-index:30; background:rgba(11,11,14,0.94); backdrop-filter:blur(14px); border-bottom:1px solid var(--border); padding:10px 14px; display:flex; align-items:center; justify-content:space-between; height:56px; }
+  .top-left { display:flex; align-items:center; gap:12px; }
+  .burger { width:38px; height:38px; border-radius:10px; border:1px solid var(--border); background:var(--surface); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; cursor:pointer; }
+  .burger span { display:block; width:17px; height:2px; border-radius:2px; background:#e6e6eb; }
+  .brand { font-weight:800; letter-spacing:2px; font-size:17px; }
+  .brand span { color:var(--red); }
+  .cart-btn { background:var(--red); border:none; color:#fff; font-weight:700; padding:8px 12px; border-radius:10px; font-size:13px; cursor:pointer; display:flex; align-items:center; gap:7px; }
+  .cart-count { background:#000; color:#fff; font-size:11px; font-weight:800; min-width:19px; height:19px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; padding:0 5px; }
+  .drawer-overlay { position:fixed; inset:0; background:rgba(0,0,0,0.65); z-index:70; opacity:0; pointer-events:none; transition:opacity .2s; }
+  .drawer-overlay.open { opacity:1; pointer-events:auto; }
+  .drawer { position:fixed; top:0; left:0; bottom:0; width:80%; max-width:320px; background:#121216; border-right:1px solid var(--border); z-index:80; transform:translateX(-100%); transition:transform .22s; display:flex; flex-direction:column; }
+  .drawer.open { transform:translateX(0); }
+  .drawer-head { padding:18px 12px 14px; gap:8px; min-width:0; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; }
+  .drawer-brand { min-width:0; flex:1; font-weight:800; letter-spacing:1.8px; font-size:17px; }
+  .drawer-brand span { color:var(--red); }
+  .drawer-close { flex:0 0 auto; white-space:nowrap; padding:0 9px; font-size:12px; background:var(--surface-2); border:1px solid var(--border); color:var(--muted); min-width:64px; height:32px; border-radius:8px; cursor:pointer; }
+  .drawer-menu { padding:10px; display:flex; flex-direction:column; gap:4px; }
+  .drawer-item { display:flex; align-items:center; gap:12px; width:100%; background:transparent; border:none; color:var(--text); padding:12px; border-radius:11px; font-size:14.5px; font-weight:600; text-align:left; cursor:pointer; }
+  .drawer-badge { margin-left:auto; background:var(--red); color:#fff; font-size:11px; font-weight:800; padding:2px 7px; border-radius:99px; }
+  .view { display:none; padding:14px 14px 30px; max-width:720px; margin:0 auto; }
+  .view.active { display:block; }
+  .search-wrap { margin-bottom:8px; }
+  .search-input { width:100%; background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:11px 14px; color:var(--text); font-size:14px; outline:none; }
+  .search-input::placeholder { color:var(--muted); }
+  .total-count { font-size:12.5px; color:var(--muted); margin:0 0 8px 2px; font-weight:600; }
+  .cats { display:flex; gap:8px; overflow-x:auto; padding:2px 0 12px; scrollbar-width:none; }
+  .cats::-webkit-scrollbar { display:none; }
+  .cat-pill { white-space:nowrap; background:var(--surface); color:var(--muted); border:1px solid var(--border); padding:8px 14px; border-radius:999px; font-size:13px; font-weight:600; cursor:pointer; }
+  .cat-pill.active { background:var(--red); color:#fff; border-color:var(--red); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:16px; overflow:hidden; display:flex; flex-direction:column; cursor:pointer; }
+  .card-img-wrap { position:relative; width:100%; height:170px; background:#17171c; overflow:hidden; }
+  .card-img { width:100%; height:100%; object-fit:cover; display:block; }
+  .favorite-heart { position:absolute; top:9px; right:9px; z-index:4; width:34px; height:34px; border:0; border-radius:50%; background:rgba(0,0,0,.62); color:#fff; font-size:21px; display:flex; align-items:center; justify-content:center; cursor:pointer; }
+  .favorite-heart.active { color:#3b82f6; }
+  .favorite-modal-btn { width:100%; margin:10px 0; background:var(--surface-2); border:1px solid var(--border); color:var(--text); border-radius:11px; padding:12px; font-weight:700; }
+  .bulk-toolbar { display:none; position:sticky; top:60px; z-index:25; background:#202027; border:1px solid var(--border); border-radius:12px; padding:10px; margin:0 0 12px; gap:8px; align-items:center; flex-wrap:wrap; }
+  .bulk-toolbar.open { display:flex; }
+  .bulk-toolbar select { flex:1; min-width:130px; background:#111116; color:#fff; border:1px solid var(--border); border-radius:8px; padding:9px; }
+  .card.bulk-selected { outline:3px solid var(--red); }
+  .bulk-mark { display:none; position:absolute; left:9px; top:9px; z-index:5; width:25px; height:25px; border-radius:50%; background:var(--red); color:white; align-items:center; justify-content:center; font-weight:800; }
+  .card.bulk-selected .bulk-mark { display:flex; }
+  .drawer-item img { flex:0 0 20px; }
+
+  .card-cat { position:absolute; left:8px; top:8px; background:rgba(0,0,0,0.68); color:#ddd; font-size:10px; font-weight:700; text-transform:uppercase; padding:4px 7px; border-radius:6px; }
+  .card-body { padding:10px 11px 12px; display:flex; flex-direction:column; gap:6px; flex:1; }
+  .card-title { font-size:13.5px; font-weight:650; line-height:1.3; }
+  .card-foot { display:flex; align-items:center; justify-content:space-between; margin-top:auto; }
+  .card-price { font-size:13.5px; font-weight:800; }
+  .card-alt { font-size:11px; color:var(--muted); margin-top:2px; line-height:1.3; }
+  .sheet-bg { position:fixed; inset:0; background:rgba(0,0,0,0.78); display:none; align-items:flex-end; z-index:60; }
+  .sheet-bg.open { display:flex; }
+  .sheet { background:var(--surface); width:100%; max-width:720px; margin:0 auto; max-height:92vh; overflow-y:auto; border-radius:22px 22px 0 0; border-top:1px solid var(--border); padding:14px 16px 30px; display:flex; flex-direction:column; gap:13px; }
+  .sheet-handle { width:40px; height:4px; border-radius:99px; background:#3a3a44; margin:0 auto 2px; }
+  .gallery-wrap { position:relative; width:100%; height:380px; max-height:55vh; min-height:260px; border-radius:14px; overflow:hidden; background:#1b1b20; flex-shrink:0; }
+  .gallery { display:flex; width:100%; height:100%; overflow-x:auto; scroll-snap-type:x mandatory; scrollbar-width:none; -webkit-overflow-scrolling:touch; }
+  .gallery::-webkit-scrollbar { display:none; }
+  .gallery-img { flex:0 0 100%; width:100%; height:100%; object-fit:contain; scroll-snap-align:center; display:block; background:#111; }
+  .gallery-counter { position:absolute; right:10px; bottom:10px; background:rgba(0,0,0,0.65); color:#fff; font-size:11px; font-weight:700; padding:4px 8px; border-radius:99px; z-index:2; }
+  .sheet-title { font-size:19px; font-weight:750; }
+  .sheet-desc { color:var(--muted); font-size:13.5px; line-height:1.45; }
+  .price-grid { display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; }
+  .price-box { background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:8px 6px; font-size:13px; font-weight:700; text-align:center; }
+  .price-box small { display:block; font-size:10px; color:var(--muted); font-weight:600; margin-bottom:2px; }
+  .label { font-size:11.5px; font-weight:700; color:var(--muted); text-transform:uppercase; margin-bottom:7px; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; }
+  #mColors { max-height:250px; overflow-y:auto; }
+  .chip { padding:8px 14px; border-radius:10px; border:1px solid var(--border); background:var(--surface-2); color:var(--text); font-size:13.5px; font-weight:600; cursor:pointer; }
+  .chip.active { background:var(--red); border-color:var(--red); color:#fff; }
+  .btn-primary { width:100%; padding:14px; border-radius:13px; border:none; background:var(--red); color:#fff; font-size:15px; font-weight:750; cursor:pointer; }
+  .btn-primary:disabled { opacity:.55; }
+  .btn-ghost { background:var(--surface-2); border:1px solid var(--border); color:var(--text); padding:10px 13px; border-radius:11px; font-weight:600; font-size:13px; cursor:pointer; }
+  .view-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
+  .view-title { font-size:20px; font-weight:800; }
+  .cart-row { background:var(--surface); border:1px solid var(--border); border-radius:14px; padding:10px; display:flex; gap:11px; align-items:center; margin-bottom:10px; }
+  .cart-thumb { width:66px; height:74px; border-radius:10px; object-fit:cover; background:#1b1b20; flex-shrink:0; }
+  .cart-mid { flex:1; min-width:0; }
+  .cart-name { font-size:14px; font-weight:650; }
+  .cart-meta { font-size:12px; color:var(--muted); }
+  .cart-price { font-size:13px; font-weight:750; margin-top:5px; }
+  .cart-controls { display:flex; flex-direction:column; align-items:flex-end; gap:8px; }
+  .check { width:22px; height:22px; accent-color:var(--red); }
+  .del-x { background:transparent; border:1px solid var(--border); color:var(--muted); width:28px; height:28px; border-radius:8px; cursor:pointer; }
+  .summary-card { background:var(--surface); border:1px solid var(--border); border-radius:14px; padding:14px; margin:14px 0; }
+  .summary-line { display:flex; justify-content:space-between; gap:10px; font-size:13.5px; margin-bottom:7px; }
+  .summary-total { display:flex; justify-content:space-between; font-size:17px; font-weight:800; padding-top:9px; border-top:1px solid var(--border); }
+  .eta-line { margin-top:10px; padding-top:10px; border-top:1px dashed var(--border); font-size:12.5px; color:var(--muted); }
+  .steps { display:flex; gap:8px; margin-bottom:16px; }
+  .step-pill { flex:1; padding:9px; border-radius:10px; background:var(--surface); border:1px solid var(--border); font-size:12.5px; font-weight:650; color:var(--muted); text-align:center; }
+  .step-pill.active { background:var(--red-soft); border-color:rgba(37,99,235,0.5); color:#fff; }
+  .form-card { background:var(--surface); border:1px solid var(--border); border-radius:16px; padding:14px; margin-bottom:14px; }
+  .field { margin-bottom:12px; }
+  .field label { display:block; font-size:12px; color:var(--muted); font-weight:600; margin-bottom:6px; }
+  .input { width:100%; background:var(--surface-2); border:1px solid var(--border); border-radius:11px; padding:12px 13px; color:#fff; font-size:14.5px; outline:none; }
+  .pay-box { background:linear-gradient(145deg,#0c1426,#141417); border:1px solid rgba(37,99,235,0.45); border-radius:14px; padding:14px; margin-bottom:14px; }
+  .pay-title { font-size:11.5px; color:var(--red); font-weight:800; margin-bottom:6px; }
+  .pay-text { font-size:14px; line-height:1.45; white-space:pre-wrap; margin-bottom:11px; }
+  .copy-btn { background:rgba(37,99,235,0.18); border:1px solid var(--red); color:#fff; padding:8px 13px; border-radius:9px; font-size:12.5px; font-weight:650; cursor:pointer; }
+  .upload-box { border:1.5px dashed #3a3a44; border-radius:14px; padding:16px; text-align:center; background:var(--surface); margin-bottom:14px; }
+  .upload-box input { display:none; }
+  .upload-label { display:inline-block; background:var(--surface-2); border:1px solid var(--border); padding:10px 16px; border-radius:10px; font-size:13.5px; font-weight:650; cursor:pointer; }
+  .receipt-preview { margin-top:12px; display:none; align-items:center; gap:10px; background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:8px 10px; }
+  .receipt-preview img { width:42px; height:42px; border-radius:6px; object-fit:cover; }
+  .checkout-actions { display:flex; gap:10px; margin-top:14px; }
+  .success-box { background:var(--surface); border:1px solid var(--border); border-radius:18px; padding:28px 18px; text-align:center; margin-top:20px; }
+  .success-icon { width:64px; height:64px; border-radius:50%; background:rgba(46,204,113,0.14); color:#2ecc71; font-size:32px; display:flex; align-items:center; justify-content:center; margin:0 auto 14px; }
+  .empty { text-align:center; color:var(--muted); padding:40px 20px; font-size:14px; }
+  .order-card { background:var(--surface); border:1px solid var(--border); border-radius:16px; padding:13px; margin-bottom:12px; }
+  .order-head { display:flex; justify-content:space-between; margin-bottom:4px; }
+  .status-badge { padding:4px 9px; border-radius:99px; font-size:11px; font-weight:800; color:#fff; }
+  .contact-row { display:flex; align-items:center; justify-content:space-between; background:var(--surface-2); border:1px solid var(--border); padding:12px 13px; border-radius:12px; margin-bottom:10px; }
+  .load-more { display:block; width:100%; margin:14px auto 0; padding:12px; border-radius:12px; border:1px solid var(--border); background:var(--surface); color:var(--text); font-weight:650; cursor:pointer; }
+  .measure-block { background:var(--surface-2); border:1px solid var(--border); border-radius:14px; padding:12px; }
+  .size-table { width:100%; border-collapse:collapse; font-size:12px; margin-top:4px; }
+  .size-table th, .size-table td { border:1px solid var(--border); padding:6px 3px; text-align:center; }
+  .size-table th { background:var(--surface); color:var(--muted); font-weight:700; font-size:10.5px; line-height:1.2; }
+  .size-table td { background:var(--surface-2); font-weight:650; }
+  .size-table tr:nth-child(even) td { background:#1a1a20; }
+  .measure-hint { margin-top:8px; font-size:11px; color:var(--muted); text-align:center; line-height:1.35; }
+  .admin-photo-grid { display:flex; flex-wrap:wrap; gap:12px; padding-top:4px; }
+  .admin-photo { position:relative; width:76px; height:76px; flex-shrink:0; }
+  .admin-photo img { width:76px; height:76px; object-fit:cover; border-radius:10px; border:1px solid var(--border); }
+  .admin-photo button { position:absolute; top:-8px; right:-8px; background:var(--red); color:#fff; border:2px solid var(--surface); width:26px; height:26px; border-radius:50%; font-size:13px; font-weight:800; cursor:pointer; display:flex; align-items:center; justify-content:center; z-index:5; }
+  .brand,.drawer-brand { letter-spacing:-0.3px; font-size:19px; font-style:italic; background:linear-gradient(90deg,#60a5fa,#2563eb); -webkit-background-clip:text; background-clip:text; color:transparent; }
+  .drawer-item { color:#60a5fa; }
+  .del-x { width:auto; height:auto; padding:7px 10px; font-size:12px; line-height:1.2; white-space:nowrap; flex-shrink:0; }
+  .favorite-heart svg { width:23px; height:19px; fill:none; stroke:currentColor; stroke-width:2; stroke-linejoin:round; }
+  .favorite-heart.active svg { fill:currentColor; }
+  .stock { align-self:flex-start; font-size:11px; font-weight:700; color:#2ecc71; background:rgba(46,204,113,0.14); padding:3px 8px; border-radius:99px; }
+  .search-wrap { position:relative; }
+  .search-ico { position:absolute; left:12px; top:50%; transform:translateY(-50%); width:20px; height:20px; }
+  .search-input { padding-left:40px; }
+  .pay-card { background:linear-gradient(135deg,#1d4ed8,#0b1f4d); border-radius:14px; padding:16px; margin-bottom:11px; }
+  .pay-bank { font-weight:700; font-size:14px; }
+  .pay-num { font-size:20px; font-weight:700; letter-spacing:1.5px; margin:20px 0 14px; white-space:nowrap; }
+  .pay-holder { font-size:14px; font-weight:650; } .pay-holder small { display:block; font-size:10.5px; opacity:.7; }
+  .help-line { font-size:13px; color:var(--muted); margin-bottom:14px; } .help-line a { color:#60a5fa; }
+  .tgi { width:22px; height:22px; object-fit:contain; vertical-align:middle; }
+  .load-more { background:#2563eb; border-color:#2563eb; color:#fff; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="top-left">
+    <button class="burger" onclick="openMenu()"><span></span><span></span><span></span></button>
+    <div class="brand">Trendystoremd</div>
+  </div>
+  <button class="cart-btn" onclick="showView('cartView')">Корзина <span class="cart-count" id="cartCount">0</span></button>
+</header>
+<div class="drawer-overlay" id="drawerOverlay" onclick="closeMenu()"></div>
+<aside class="drawer" id="drawer">
+  <div class="drawer-head"><div class="drawer-brand">Trendystoremd</div><button class="drawer-close" onclick="closeMenu()">Закрыть</button></div>
+  <div class="drawer-menu">
+    <button class="drawer-item" onclick="goFromMenu('catalogView')"><img class="tgi" src="/api/custom_emoji?e=catalog" alt="" onerror="this.replaceWith('📝')">Каталог</button>
+    <button class="drawer-item" onclick="goFromMenu('favoritesView')"><img class="tgi" src="/api/custom_emoji?e=fav" alt="" onerror="this.replaceWith('❤️')">Избранное <span class="drawer-badge" id="favoriteCount">0</span></button>
+    <button class="drawer-item" onclick="goFromMenu('cartView')"><img class="tgi" src="/api/custom_emoji?e=cart" alt="" onerror="this.replaceWith('🛒')">Корзина <span class="drawer-badge" id="drawerCartCount">0</span></button>
+    <button class="drawer-item" onclick="goFromMenu('ordersView')"><img class="tgi" src="/api/custom_emoji?e=orders" alt="" onerror="this.replaceWith('📦')">Мои заказы</button>
+    <button class="drawer-item" onclick="openLink('__REVIEWS_URL__')"><img class="tgi" src="/api/custom_emoji?e=reviews" alt="" onerror="this.replaceWith('⭐')">Отзывы</button>
+    <button class="drawer-item" onclick="openLink('__SUPPORT_URL__')"><img class="tgi" src="/api/custom_emoji?e=support" alt="" onerror="this.replaceWith('💬')">Техподдержка</button>
+    <button class="drawer-item" onclick="goFromMenu('contacts')"><img class="tgi" src="/api/custom_emoji?e=contacts" alt="" onerror="this.replaceWith('📞')">Контакты</button>
+  </div>
+</aside>
+<div id="catalogView" class="view active">
+  <div class="search-wrap">
+    <img class="search-ico" src="/api/custom_emoji?static=1&e=search" alt="" onerror="this.outerHTML='<span class=search-ico>🔍</span>'"><input id="searchInput" class="search-input" type="search" placeholder="Поиск товара..." oninput="onSearch(this.value)">
+  </div>
+  <div class="total-count" id="totalCount">Всего товаров: 0</div>
+  <div class="cats" id="catsBar"></div>
+  <div class="cats" id="filtersBar"></div>
+  <div class="bulk-toolbar" id="bulkToolbar"><b id="bulkCount">Выбрано: 0</b><button class="btn-ghost" onclick="bulkDelete()">Удалить</button><select id="bulkCategory"><option value="">Переместить в категорию…</option><option>Обувь</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select><button class="btn-primary" onclick="bulkMove()">Переместить</button><button class="btn-ghost" onclick="selectAllFound()">Выбрать все найденные</button><input id="mergeName" class="input" placeholder="Общее название"><button class="btn-ghost" onclick="bulkMerge()">Объединить в карточку</button><button class="btn-ghost" onclick="clearBulkSelection()">Отмена</button></div>
+  <div class="grid" id="productsGrid"></div>
+  <button class="load-more" id="loadMoreBtn" onclick="loadMore()" style="display:none;">Показать ещё</button>
+</div>
+<div id="favoritesView" class="view"><div class="view-head"><div class="view-title">Избранное</div><button class="btn-ghost" onclick="showView('catalogView')">← В каталог</button></div><div class="grid" id="favoritesGrid"></div></div>
+<div id="cartView" class="view">
+  <div class="view-head"><div class="view-title">Корзина</div><button class="btn-ghost" onclick="showView('catalogView')">← В каталог</button></div>
+  <div id="cartList"></div>
+  <div class="summary-card" id="cartSummary" style="display:none;">
+    <div class="summary-total"><span>Итого</span><span id="cartTotal">0 MDL</span></div>
+    <div class="eta-line" id="cartTotalAlt"></div>
+    <div class="eta-line">Срок доставки: <b>__ETA_TEXT__</b></div>
+  </div>
+  <button class="btn-primary" id="toCheckoutBtn" onclick="goCheckout()" style="display:none;">Перейти к оформлению</button>
+</div>
+<div id="checkoutView" class="view">
+  <div class="view-head"><div class="view-title">Оформление</div><button class="btn-ghost" id="checkoutBackBtn" onclick="checkoutBack()">← Назад</button></div>
+  <div class="steps"><div class="step-pill active" id="stepPill1">1. Данные</div><div class="step-pill" id="stepPill2">2. Оплата</div></div>
+  <div class="help-line">Возникли трудности с оформлением заказа? Пиши <img class="tgi" src="/api/custom_emoji?e=support" alt="" onerror="this.replaceWith('👤')"> <a href="#" onclick="openLink('__SUPPORT_URL__');return false;">@mishcorj0102</a></div>
+  <div id="checkoutStep1">
+    <div class="form-card">
+      <div class="field"><label>ФИО *</label><input class="input" id="fio" placeholder="Иванов Иван Иванович"></div>
+      <div class="field"><label>Телефон *</label><input class="input" id="phone" placeholder="+373 60 123-45-67" inputmode="tel"></div>
+      <div class="field"><label>Город / пункт выдачи *</label><input class="input" id="address" placeholder="Кишинёв или ПВЗ"></div>
+      <div class="field"><label>Улица, дом *</label><input class="input" id="street" placeholder="ул. Штефана чел Маре, 1"></div>
+      <div class="field"><label>Почтовый индекс *</label><input class="input" id="postcode" placeholder="MD-2001"></div>
+      <div class="field"><label>Комментарий</label><textarea class="input" id="comment" placeholder="Необязательно"></textarea></div>
+    </div>
+    <div class="summary-card"><div id="checkoutStep1Items"></div><div class="summary-total"><span>Сумма заказа</span><span id="checkoutStep1Total">0 MDL</span></div></div>
+    <button class="btn-primary" onclick="goPaymentStep()">Далее — к оплате</button>
+  </div>
+  <div id="checkoutStep2" style="display:none;">
+    <div class="pay-box"><div class="pay-title">Реквизиты для оплаты</div><div class="pay-card"><div class="pay-bank">Moldindconbank</div><div class="pay-num" onclick="copyPay()">4028 1204 1061 4156</div><div class="pay-holder"><small>Получатель</small>Cojocari Mihail</div></div><button class="copy-btn" onclick="copyPay()">Скопировать номер карты</button></div>
+    <div class="upload-box">
+      <div class="label">Подтверждение оплаты *</div>
+      <label class="upload-label" for="receiptInput">📎 Прикрепить чек (фото / PDF)</label>
+      <input type="file" id="receiptInput" accept="image/*,.pdf" onchange="onReceiptSelected(this)">
+      <div class="receipt-preview" id="receiptPreview"><div id="receiptPreviewMedia"></div><div style="flex:1;text-align:left;font-size:12px;"><span id="receiptFileName"></span></div><button class="del-x" type="button" onclick="removeReceipt()">Удалить</button></div>
+    </div>
+    <div class="summary-card"><div class="summary-total"><span>К оплате</span><span id="checkoutTotal">0 MDL</span></div><div class="eta-line">Срок доставки: <b>__ETA_TEXT__</b></div></div>
+    <div class="checkout-actions"><button class="btn-ghost" onclick="showCheckoutStep(1)">← Назад</button><button class="btn-primary" id="submitOrderBtn" onclick="submitOrder(this)">Подтвердить заказ</button></div>
+  </div>
+</div>
+<div id="successView" class="view">
+  <div class="success-box">
+    <div class="success-icon"></div>
+    <div class="success-title">Заказ <span id="successOrderId"></span> принят</div>
+    <div class="success-sub">Ожидайте подтверждения.</div>
+    <div style="display:flex;gap:10px;margin-top:14px;"><button class="btn-ghost" style="flex:1;" onclick="afterSuccess()">В каталог</button><button class="btn-primary" style="flex:1;" onclick="openOrdersFromSuccess()">Мои заказы</button></div>
+  </div>
+</div>
+<div id="ordersView" class="view">
+  <div class="view-head"><div class="view-title">Мои заказы</div><button class="btn-ghost" onclick="showView('catalogView')">← В каталог</button></div>
+  <button class="btn-ghost" style="margin-bottom:12px;" onclick="loadMyOrders()"> Обновить</button>
+  <div id="ordersList"></div>
+</div>
+<div class="sheet-bg" id="modalBg" onclick="if(event.target===this)closeModal()">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="gallery-wrap">
+      <div class="gallery" id="mGallery"></div>
+      <div class="gallery-counter" id="mGalleryCounter">1 / 1</div>
+    </div>
+    <div class="sheet-title" id="mName"></div>
+    <div class="stock">✓ В наличии</div>
+    <div class="sheet-desc" id="mDesc"></div>
+    <div class="price-grid">
+      <div class="price-box"><small>Молдавские леи</small><span id="pMdl"></span></div>
+      <div class="price-box"><small>Доллары</small><span id="pUsd"></span></div>
+      <div class="price-box"><small>Евро</small><span id="pEur"></span></div>
+    </div>
+    <div id="colorsBlock"><div class="label">Цвет</div><div class="chips" id="mColors"></div></div>
+    <div><div class="label" id="sizeLabel">Размер</div><div class="chips" id="mSizes"></div></div>
+    <div class="measure-block" id="measureBlock">
+      <div class="label">Замеры (см) / Measurements (cm)</div>
+      <table class="size-table">
+        <thead>
+          <tr>
+            <th>Размер<br>Size</th>
+            <th>Длина<br>Length</th>
+            <th>Грудь<br>Chest</th>
+            <th>Плечи<br>Shoulder</th>
+            <th>Рукав<br>Sleeve</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>S</td><td>63</td><td>96</td><td>40</td><td>61</td></tr>
+          <tr><td>M</td><td>66</td><td>102</td><td>42.5</td><td>62</td></tr>
+          <tr><td>L</td><td>70</td><td>110</td><td>46.5</td><td>62</td></tr>
+          <tr><td>XL</td><td>73</td><td>118</td><td>50.5</td><td>63</td></tr>
+          <tr><td>2XL</td><td>76</td><td>126</td><td>52.5</td><td>63</td></tr>
+          <tr><td>3XL</td><td>79</td><td>134</td><td>54.5</td><td>64</td></tr>
+        </tbody>
+      </table>
+      <div class="measure-hint">Погрешность ручных измерений 1–2 см<br>Manual measurement error 1–2 cm</div>
+    </div>
+    <button class="favorite-modal-btn" id="modalFavoriteBtn" onclick="toggleFavorite(currentProduct?.id)">♡ Добавить в избранное</button>
+    <button class="btn-primary" onclick="addToCartFromModal()">Добавить в корзину</button>
+    <div id="adminBlock" style="display:none; margin-top:12px; border-top:1px solid var(--border); padding-top:12px;">
+      <div class="label">Админ</div>
+      <label class="label" for="moveCategorySelect">Переместить в категорию</label>
+      <select id="moveCategorySelect" class="input" style="margin-bottom:10px;"><option>Обувь</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select>
+      <button class="btn-ghost" style="width:100%; margin-bottom:10px;" onclick="moveProductCategory()">Переместить товар</button>
+      <button class="btn-ghost" style="width:100%; margin-bottom:10px;" onclick="deleteProduct()">Удалить товар</button>
+      <label class="label" for="adminName">Название</label>
+      <input id="adminName" class="input" style="margin-bottom:10px;">
+      <label class="label" for="adminPrice">Новая цена, € (пусто — не менять)</label>
+      <input id="adminPrice" class="input" inputmode="decimal" style="margin-bottom:10px;">
+      <button class="btn-ghost" style="width:100%; margin-bottom:10px;" onclick="saveProduct()">Сохранить название и цену</button>
+      <label class="label" for="adminFiles">Добавить фото в выбранный цвет</label>
+      <input id="adminFiles" type="file" accept="image/*" multiple class="input" style="margin-bottom:10px;" onchange="uploadPhotos(this)">
+      <input id="adminAlbum" class="input" placeholder="Ссылка на альбом Yupoo" style="margin-bottom:10px;">
+      <button class="btn-ghost" style="width:100%; margin-bottom:10px;" onclick="addAlbum()">Добавить фото из альбома</button>
+      <div id="adminPhotos"></div>
+    </div>
+  </div>
+</div>
+<div class="sheet-bg" id="contactsModal" onclick="if(event.target===this)closeContacts()">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">Контакты</div>
+    <div class="contact-row"><div><b>Telegram</b><div style="color:var(--muted);font-size:12px;">@mishcorj0102</div></div><button class="btn-ghost" onclick="openLink('__CONTACTS_URL__')">Написать</button></div>
+    <button class="btn-primary" onclick="closeContacts()">Закрыть</button>
+  </div>
+</div>
+<script>
+const tg = window.Telegram.WebApp;
+tg.ready(); tg.expand();
+const rawFetch = window.fetch.bind(window);
+window.fetch = (url, opt = {}) => rawFetch(url, String(url).startsWith("/api/") ? {...opt, headers: {...(opt.headers || {}), "X-Init-Data": tg.initData || ""}} : opt);
+const PAYMENT_DETAILS = __PAYMENT_JSON__;
+const ADMIN_ID = __ADMIN_ID__;
+const ADMIN_USERNAME = '__ADMIN_USERNAME__';
+const HEART = '<svg viewBox="0 0 24 22"><path d="M12 20C5 15.5 2 12 2 7.8 2 4.6 4.4 2.5 7.2 2.5c2 0 3.7 1 4.8 2.7 1.1-1.7 2.8-2.7 4.8-2.7 2.8 0 5.2 2.1 5.2 5.3C22 12 19 15.5 12 20Z"/></svg>';
+let products = [];
+let totalProducts = 0;
+let cart = JSON.parse(localStorage.getItem("shop_cart_v3") || "[]");
+let activeCat = "Все", searchQuery = "", currentProduct = null, selectedSize = null, selectedColor = null, checkoutStep = 1;
+let receiptBase64 = "", receiptMime = "", receiptName = "";
+let visibleCount = 60;
+let sortMode = '', onePhotoOnly = false, filteredList = [];
+let favoriteIds = new Set();
+let selectedProductIds = new Set();
+let longPressTimer = null, longPressTriggered = false;
+
+function fmtMdl(n) { return Number(n || 0).toLocaleString("ru-RU", {maximumFractionDigits: 2}) + " MDL"; }
+function fmtUsd(n) { return "$" + Number(n || 0).toFixed(2); }
+function fmtEur(n) { return "€" + Number(n || 0).toFixed(2); }
+function priceLine(p) { return `${fmtMdl(p.price_mdl)} · ${fmtUsd(p.price_usd)} · ${fmtEur(p.price_eur)}`; }
+
+function getSizeType(p) {
+  if (p && p.size_type) return p.size_type;
+  const c = p.category || "";
+  if (c === "Обувь") return "Обувь (EU 36–46)";
+  if (c === "Аксессуары") return "Универсальный (One Size)";
+  return "Одежда (S–3XL)";
+}
+
+function saveCart() { localStorage.setItem("shop_cart_v3", JSON.stringify(cart)); updateCartBadge(); }
+function updateCartBadge() { document.getElementById("cartCount").textContent = cart.length; document.getElementById("drawerCartCount").textContent = cart.length; }
+function openLink(url) { closeMenu(); if (url.startsWith("https://t.me/") && tg.openTelegramLink) tg.openTelegramLink(url); else if (tg.openLink) tg.openLink(url); else window.open(url, "_blank"); }
+function openMenu() { document.getElementById("drawer").classList.add("open"); document.getElementById("drawerOverlay").classList.add("open"); }
+function closeMenu() { document.getElementById("drawer").classList.remove("open"); document.getElementById("drawerOverlay").classList.remove("open"); }
+function closeContacts() { document.getElementById("contactsModal").classList.remove("open"); }
+function goFromMenu(t) { closeMenu(); if (t === "contacts") { document.getElementById("contactsModal").classList.add("open"); return; } showView(t); if (t === "ordersView") loadMyOrders(); }
+function showView(id) {
+  ["catalogView","favoritesView","cartView","checkoutView","successView","ordersView"].forEach(v => document.getElementById(v).classList.toggle("active", v === id));
+  if (id === "cartView") renderCart();
+  if (id === "favoritesView") renderFavorites();
+  if (id === "checkoutView") { showCheckoutStep(1); renderCheckout(); }
+  window.scrollTo(0, 0);
+}
+function isAdmin() { return !!window.SHOP_IS_ADMIN; }
+function idsOf(p) { return p.ids || [p.id]; }
+function countItems(list) { return list.reduce((n, p) => n + idsOf(p).length, 0); }
+function findProduct(id) { return products.find(x => idsOf(x).includes(id)); }
+function isFav(p) { return idsOf(p).some(i => favoriteIds.has(Number(i))); }
+function variantId() { return currentProduct.color_src?.[selectedColor]?.[0] ?? currentProduct.id; }
+async function loadCatalog() {
+  const u = tg.initDataUnsafe?.user;
+  const res = await fetch("/api/catalog?v=" + Date.now() + (u ? "&user_id="+encodeURIComponent(u.id)+"&username="+encodeURIComponent(u.username||"") : ""));
+  const data = await res.json();
+  await loadFavorites();
+  if (Array.isArray(data)) {
+    products = data; totalProducts = data.length;
+  } else {
+    products = data.items || []; totalProducts = data.total || products.length;
+    window.SHOP_IS_ADMIN = !!data.is_admin;
+  }
+  cart = cart.map(it => {
+    const p = findProduct(it.product_id);
+    if (!p) return it;
+    const label = Object.keys(p.color_src || {}).find(k => p.color_src[k][0] === it.product_id);
+    const v = p.variants?.[label] || p;
+    return {...it, name:p.name, price:v.price, price_mdl:v.price_mdl, price_usd:v.price_usd, price_eur:v.price_eur};
+  });
+  saveCart();
+  visibleCount = 60;
+  renderCats(); renderGrid(); updateCartBadge();
+  const q = new URLSearchParams(location.search), pid = Number(q.get("product"));
+  if (pid) {
+    await openProduct(pid);
+    const src = currentProduct?.color_src; let c = q.get("color");
+    if (src && src[c]?.[0] !== pid) c = Object.keys(src).find(k => src[k][0] === pid);
+    if (c && currentProduct?.color_photos?.[c]) pickColor(c);
+  }
+}
+function renderCats() {
+  const order = ["Обувь", "Верхняя одежда", "Нижняя одежда", "Аксессуары"];
+  const cats = ["Все", ...order.filter(c => products.some(p => p.category === c))];
+  document.getElementById("catsBar").innerHTML = cats.map(c => `<button class="cat-pill ${c===activeCat?'active':''}" onclick="setCat('${c}')">${c}</button>`).join("");
+}
+function setCat(c) { activeCat = c; visibleCount = 60; renderCats(); renderGrid(); }
+function normalizeSearch(v) {
+  return (v || "").toLowerCase().replace(/ё/g,"е").replace(/[^\p{L}\p{N}]+/gu," ").trim().replace(/\s+/g," ");
+}
+function editDistance(a,b) {
+  if (Math.abs(a.length-b.length)>2) return 99;
+  let prev = Array.from({length:b.length+1},(_,i)=>i);
+  for (let i=1;i<=a.length;i++) {
+    const cur=[i];
+    for(let j=1;j<=b.length;j++) cur[j]=Math.min(cur[j-1]+1,prev[j]+1,prev[j-1]+(a[i-1]===b[j-1]?0:1));
+    prev=cur;
+  }
+  return prev[b.length];
+}
+function fuzzyTokenMatch(token, words) {
+  if (words.some(w => w.includes(token) || token.includes(w))) return true;
+  if (token.length < 4) return false;
+  return words.some(w => Math.abs(w.length-token.length)<=2 && editDistance(token,w)<=1);
+}
+let searchTimer;
+function onSearch(val) { clearTimeout(searchTimer); searchTimer = setTimeout(() => { searchQuery = normalizeSearch(val); visibleCount = 60; renderGrid(); }, 400); }
+function renderGrid() {
+  const grid = document.getElementById("productsGrid");
+  let list = activeCat === "Все" ? products : products.filter(p => p.category === activeCat);
+  if (searchQuery) {
+    const tokens = searchQuery.split(/\s+/).filter(Boolean);
+    list = list.filter(p => {
+      const hay = normalizeSearch([p.name,p.category,p.colors,p.description,p.search].join(" "));
+      const words = hay.split(" ").filter(Boolean);
+      return tokens.every(t => fuzzyTokenMatch(t, words));
+    });
+    document.getElementById("totalCount").textContent = "Найдено товаров: " + countItems(list) + " из " + totalProducts;
+  } else {
+    document.getElementById("totalCount").textContent = "Всего доступно товаров: " + totalProducts + (activeCat !== "Все" ? " (в разделе: " + countItems(list) + ")" : "");
+  }
+  renderFilters();
+  if (onePhotoOnly) list = list.filter(p => photoCount(p) === 1);
+  if (sortMode === 'new') list = [...list].sort((a, b) => Math.max(...idsOf(b)) - Math.max(...idsOf(a)));
+  if (sortMode === 'cheap') list = [...list].sort((a, b) => a.price_mdl - b.price_mdl);
+  if (sortMode === 'expensive') list = [...list].sort((a, b) => b.price_mdl - a.price_mdl);
+  filteredList = list;
+  if (!list.length) {
+    grid.innerHTML = `<div class="empty" style="grid-column:1/-1;">Ничего не найдено</div>`;
+    document.getElementById("loadMoreBtn").style.display = "none";
+    return;
+  }
+  const shown = list.slice(0, visibleCount);
+  grid.innerHTML = shown.map(p => `
+    <div class="card ${selectedProductIds.has(p.id)?'bulk-selected':''}" data-product-id="${p.id}" onclick="cardClick(event,${p.id})" onpointerdown="startCardPress(event,${p.id})" onpointerup="cancelCardPress()" onpointerleave="cancelCardPress()" onpointercancel="cancelCardPress()" onpointermove="moveCardPress(event)" oncontextmenu="event.preventDefault()">
+      <div class="card-img-wrap"><img class="card-img" src="${p.photo_url}" loading="lazy" alt="" onerror="this.closest('.card').remove()"><div class="bulk-mark">✓</div><div style="position:absolute;right:8px;bottom:8px;background:rgba(0,0,0,.68);color:#fff;font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;">📷 ${photoCount(p)}</div><button class="favorite-heart ${isFav(p)?'active':''}" onclick="event.stopPropagation();toggleFavorite(${p.id})" aria-label="В избранное">${HEART}</button><div class="card-cat">${p.category}</div></div>
+      <div class="card-body">
+        <div class="card-title">${p.name}</div>
+        <div class="stock">✓ В наличии</div>
+        <div class="card-foot">
+          <div>
+            <div class="card-price">${fmtMdl(p.price_mdl)}</div>
+            <div class="card-alt">${fmtUsd(p.price_usd)} · ${fmtEur(p.price_eur)}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `).join("");
+  document.getElementById("loadMoreBtn").style.display = list.length > visibleCount ? "block" : "none";
+}
+async function loadFavorites(){
+  const u=tg.initDataUnsafe?.user; if(!u)return;
+  try { const r=await fetch(`/api/favorites?user_id=${u.id}`); const d=await r.json(); favoriteIds=new Set((d.ids||[]).map(Number)); updateFavoriteCount(); } catch(e){}
+}
+function updateFavoriteCount(){const el=document.getElementById('favoriteCount'); if(el)el.textContent=favoriteIds.size;}
+async function toggleFavorite(pid){
+  const u=tg.initDataUnsafe?.user; if(!u||!pid)return;
+  const p=findProduct(Number(pid)); if(!p)return;
+  const enable=!isFav(p);
+  const targets=enable?[p.id]:idsOf(p).filter(i=>favoriteIds.has(Number(i)));
+  for(const id of targets){
+    const r=await fetch('/api/favorites/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:u.id,product_id:id,enabled:enable})});
+    const d=await r.json(); if(!d.ok){tg.showAlert('Не удалось изменить избранное');return;}
+    if(enable)favoriteIds.add(Number(id));else favoriteIds.delete(Number(id));
+  }
+  updateFavoriteCount(); renderGrid(); if(document.getElementById('favoritesView').classList.contains('active'))renderFavorites();
+  const b=document.getElementById('modalFavoriteBtn'); if(b&&currentProduct&&p.id===currentProduct.id)b.textContent=enable?'♥ В избранном':'♡ Добавить в избранное';
+}
+function renderFilters() {
+  const chip = (on, click, text) => `<button class="cat-pill ${on?'active':''}" onclick="${click}">${text}</button>`;
+  document.getElementById('filtersBar').innerHTML =
+    chip(sortMode==='new', "setSort('new')", 'Новинки') + chip(sortMode==='cheap', "setSort('cheap')", 'Сначала дешевле') +
+    chip(sortMode==='expensive', "setSort('expensive')", 'Сначала дороже') + chip(onePhotoOnly, 'toggleOnePhoto()', 'С одним фото');
+}
+function setSort(m) { sortMode = sortMode === m ? '' : m; visibleCount = 60; renderGrid(); }
+function toggleOnePhoto() { onePhotoOnly = !onePhotoOnly; visibleCount = 60; renderGrid(); }
+function selectedIds() { return [...selectedProductIds].flatMap(i => { const p = findProduct(i); return p ? idsOf(p) : [i]; }); }
+function selectAllFound() { filteredList.forEach(p => selectedProductIds.add(p.id)); updateBulkToolbar(); renderGrid(); }
+async function bulkMerge() {
+  const name = document.getElementById('mergeName').value.trim();
+  if (!name) { tg.showAlert('Впишите общее название'); return; }
+  if (await adminPost('edit_product', {ids: selectedIds(), name})) {
+    document.getElementById('mergeName').value = '';
+    selectedProductIds.clear(); updateBulkToolbar(); await loadCatalog();
+  }
+}
+// выбор проведением пальца, как в галерее
+let dragAnchor = null, dragBase = null, dragY = 0, dragX = 0, dragTimer = null;
+function paintSelection() {
+  document.querySelectorAll('#productsGrid .card').forEach(c => c.classList.toggle('bulk-selected', selectedProductIds.has(Number(c.dataset.productId))));
+  updateBulkToolbar();
+}
+function startDrag(pid) {
+  dragBase = new Set(selectedProductIds); dragAnchor = Number(pid);
+  selectedProductIds.add(dragAnchor); paintSelection();
+}
+function dragTo(x, y) {
+  const card = document.elementFromPoint(x, y)?.closest('#productsGrid .card');
+  if (!card) return;
+  const ids = [...document.querySelectorAll('#productsGrid .card')].map(c => Number(c.dataset.productId));
+  const a = ids.indexOf(dragAnchor), b = ids.indexOf(Number(card.dataset.productId));
+  if (a < 0 || b < 0) return;
+  selectedProductIds.clear(); dragBase.forEach(i => selectedProductIds.add(i));
+  ids.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(i => selectedProductIds.add(i));
+  paintSelection();
+}
+function stopDrag() { dragAnchor = null; clearInterval(dragTimer); dragTimer = null; }
+document.addEventListener('touchmove', e => {
+  if (dragAnchor === null) return;
+  e.preventDefault();
+  dragX = e.touches[0].clientX; dragY = e.touches[0].clientY;
+  dragTo(dragX, dragY);
+  if (!dragTimer) dragTimer = setInterval(() => {   // прокрутка у краёв экрана
+    const step = dragY > innerHeight - 90 ? 14 : dragY < 130 ? -14 : 0;
+    if (step) { scrollBy(0, step); dragTo(dragX, dragY); }
+  }, 30);
+}, {passive: false});
+document.addEventListener('touchend', stopDrag);
+document.addEventListener('touchcancel', stopDrag);
+function photoCount(p) { return p.n || Object.values(p.color_photos || {}).flat().length || 1; }
+async function adminPost(path, body) {
+  const u = tg.initDataUnsafe?.user || {};
+  try {
+    const r = await fetch('/api/admin/' + path, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({user_id:u.id, username:u.username||'', ...body})});
+    const d = await r.json();
+    if (!d.ok) tg.showAlert(d.error || 'Ошибка');
+    return d.ok;
+  } catch (e) { tg.showAlert('Ошибка сети'); return false; }
+}
+async function reopenProduct(id, color) {
+  await loadCatalog(); await openProduct(id);
+  if (color && currentProduct?.color_photos?.[color]) pickColor(color);
+}
+function photoTarget() {
+  const src = currentProduct.color_src?.[selectedColor];
+  return {product_id: src?.[0] ?? currentProduct.id, color: src?.[1] ?? selectedColor};
+}
+async function saveProduct() {
+  const id = currentProduct.id, name = document.getElementById('adminName').value.trim();
+  const price = document.getElementById('adminPrice').value.trim();
+  if (await adminPost('edit_product', {ids: idsOf(currentProduct), name: name === currentProduct.name ? '' : name, price_eur: price})) await reopenProduct(id);
+}
+async function shrinkImage(file) {
+  const img = await createImageBitmap(file);
+  const k = Math.min(1, 1600 / Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.85);
+}
+async function uploadPhotos(input) {
+  const id = currentProduct.id, color = selectedColor, target = photoTarget();
+  let added = 0;
+  for (const file of input.files) {
+    let image;
+    try { image = await shrinkImage(file); } catch (e) { tg.showAlert('Не удалось прочитать ' + file.name); continue; }
+    if (!await adminPost('add_photo', {...target, image})) break;
+    added++;
+  }
+  input.value = '';
+  if (added) await reopenProduct(id, color);
+}
+async function addAlbum() {
+  const id = currentProduct.id, color = selectedColor;
+  const url = document.getElementById('adminAlbum').value.trim();
+  if (await adminPost('add_album', {...photoTarget(), url})) await reopenProduct(id, color);
+}
+function renderFavorites(){const g=document.getElementById('favoritesGrid');const list=products.filter(isFav);g.innerHTML=list.length?list.map(p=>`<div class="card" onclick="openProduct(${p.id})"><div class="card-img-wrap"><img class="card-img" src="${p.photo_url}" onerror="this.closest('.card').remove()"><button class="favorite-heart active" onclick="event.stopPropagation();toggleFavorite(${p.id})">${HEART}</button></div><div class="card-body"><div class="card-title">${p.name}</div><div class="stock">✓ В наличии</div><div class="card-price">${fmtMdl(p.price_mdl)}</div></div></div>`).join(''):'<div class="empty">В избранном пока пусто</div>'; }
+function beginBulkSelection(pid){if(!isAdmin())return;selectedProductIds.add(Number(pid));updateBulkToolbar();renderGrid();}
+let pressX=0,pressY=0;
+function startCardPress(e,pid){longPressTriggered=false;if(!isAdmin()||e.target.closest('button'))return;longPressTriggered=false;pressX=e.clientX;pressY=e.clientY;clearTimeout(longPressTimer);longPressTimer=setTimeout(()=>{longPressTriggered=true;startDrag(pid);},450);}
+function moveCardPress(e){if(Math.abs(e.clientX-pressX)>8||Math.abs(e.clientY-pressY)>8)cancelCardPress();}
+window.addEventListener('scroll',()=>cancelCardPress(),{passive:true});
+function cancelCardPress(){clearTimeout(longPressTimer);}
+function cardClick(e,pid){if(longPressTriggered){e.preventDefault();longPressTriggered=false;return;}if(selectedProductIds.size){if(!isAdmin())return;const n=Number(pid);selectedProductIds.has(n)?selectedProductIds.delete(n):selectedProductIds.add(n);updateBulkToolbar();renderGrid();return;}openProduct(pid);}
+function updateBulkToolbar(){const t=document.getElementById('bulkToolbar');t.classList.toggle('open',selectedProductIds.size>0);document.getElementById('bulkCount').textContent='Выбрано: '+selectedProductIds.size;}
+function clearBulkSelection(){selectedProductIds.clear();updateBulkToolbar();renderGrid();}
+async function bulkAction(action,category=''){const u=tg.initDataUnsafe?.user;if(!u||!selectedProductIds.size)return;const r=await fetch('/api/admin/bulk_products',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:u.id,username:u.username||'',ids:selectedIds().flatMap(i=>idsOf(findProduct(i)||{id:i})),action,category})});const d=await r.json();if(!d.ok){tg.showAlert('Ошибка: '+(d.error||r.status));return;}selectedProductIds.clear();updateBulkToolbar();if(action==='delete')tg.showAlert('Удалено товаров: '+d.affected);else tg.showAlert('Перемещено товаров: '+d.affected);closeModal();await loadCatalog();}
+function bulkDelete(){if(confirm('Удалить выбранные товары ('+selectedProductIds.size+')?'))bulkAction('delete');}
+function bulkMove(){const c=document.getElementById('bulkCategory').value;if(!c){tg.showAlert('Выберите категорию');return;}bulkAction('move',c);}
+
+function loadMore() { visibleCount += 60; renderGrid(); }
+function proxyUrl(u) {
+  if (!u) return "";
+  if (u.startsWith("/")) return u;
+  return "/api/gimg?u=" + encodeURIComponent(u);
+}
+function renderGallery(photos) {
+  const gal = document.getElementById("mGallery");
+  const counter = document.getElementById("mGalleryCounter");
+  if (!photos || !photos.length) {
+    gal.innerHTML = "";
+    counter.textContent = "0 / 0";
+    return;
+  }
+  gal.innerHTML = photos.map(u => `<img class="gallery-img" src="${proxyUrl(u)}" loading="lazy" alt="">`).join("");
+  counter.textContent = "1 / " + photos.length;
+  gal.scrollLeft = 0;
+  gal.onscroll = () => {
+    const idx = Math.round(gal.scrollLeft / Math.max(gal.clientWidth, 1)) + 1;
+    counter.textContent = Math.min(Math.max(idx, 1), photos.length) + " / " + photos.length;
+  };
+}
+function updateColorGallery() {
+  if (!currentProduct) return;
+  const cp = currentProduct.color_photos || {};
+  let photos = cp[selectedColor];
+  if (!photos || !photos.length) {
+    const keys = Object.keys(cp);
+    if (keys.length) {
+      selectedColor = keys[0];
+      photos = cp[selectedColor];
+    } else {
+      photos = [currentProduct.photo_url];
+    }
+  }
+  renderGallery(photos);
+}
+function renderAdminPhotos() {
+  if (!currentProduct) return;
+  const cp = currentProduct.color_photos || {};
+  let html = '';
+  const entries = Object.entries(cp);
+  if (!entries.length) {
+    html = `<div class="admin-photo"><img src="${proxyUrl(currentProduct.photo_url)}"><button onclick="deleteCoverPhoto()">✕</button></div>`;
+  } else {
+    for (const [color, arr] of entries) {
+      html += `<div style="width:100%;"><div class="label" style="margin-top:6px;">${color}</div><div class="admin-photo-grid">`;
+      arr.forEach((u, idx) => {
+        html += `<div class="admin-photo">
+          <img src="${proxyUrl(u)}">
+          <button onclick="deletePhoto('${color}', ${idx})">✕</button>
+        </div>`;
+      });
+      html += `</div></div>`;
+    }
+  }
+  document.getElementById('adminPhotos').innerHTML = html;
+}
+async function openProduct(id) {
+  const p = findProduct(id); if (!p) return;
+  if (!p.color_photos) {
+    try { const r = await fetch('/api/product/' + p.id); if (!r.ok) throw 0; p.color_photos = await r.json(); }
+    catch (e) { tg.showAlert('Не удалось загрузить фото, попробуйте ещё раз'); return; }
+  }
+  currentProduct = p; selectedSize = null; selectedColor = null;
+  document.getElementById("mName").textContent = p.name;
+  document.getElementById("modalFavoriteBtn").textContent = isFav(p) ? "♥ В избранном" : "♡ Добавить в избранное";
+  document.getElementById("mDesc").textContent = p.description || "";
+  const colors = (p.colors || "").split(",").map(s => s.trim()).filter(Boolean);
+  if (!colors.length) colors.push("Стандарт");
+  selectedColor = colors[0];
+  document.getElementById("mColors").innerHTML = colors.map((c, i) => `<button class="chip ${i===0?'active':''}" data-val="${c}" onclick="pickColor('${c}')">${p.color_src ? `<img src="/api/img/${p.color_src[c][0]}" loading="lazy" style="width:44px;height:44px;object-fit:cover;border-radius:6px;display:block;margin:0 auto 4px;">` : ""}${c}</button>`).join("");
+  document.getElementById("sizeLabel").textContent = "Размер (" + getSizeType(p) + ")";
+  showVariant();
+  document.getElementById("colorsBlock").style.display = (colors.length > 1 || colors[0] !== "Стандарт") ? "block" : "none";
+  const isHoodie = (p.name || "").toLowerCase().includes("hoodie");
+  document.getElementById("measureBlock").style.display = isHoodie ? "block" : "none";
+  const ab = document.getElementById("adminBlock");
+  if (isAdmin()) { ab.style.display = "block"; document.getElementById('moveCategorySelect').value = p.category; document.getElementById('adminName').value = p.name; document.getElementById('adminPrice').value = ''; document.getElementById('adminAlbum').value = ''; renderAdminPhotos(); } else { ab.style.display = "none"; }
+  updateColorGallery();
+  document.getElementById("modalBg").classList.add("open");
+  setTimeout(() => { const g = document.getElementById("mGallery"); if (g) g.scrollLeft = 0; }, 50);
+}
+function currentVariant() { return currentProduct.variants?.[selectedColor] || currentProduct; }
+function showVariant() {
+  const v = currentVariant();
+  document.getElementById("pMdl").textContent = fmtMdl(v.price_mdl);
+  document.getElementById("pUsd").textContent = fmtUsd(v.price_usd);
+  document.getElementById("pEur").textContent = fmtEur(v.price_eur);
+  const sizes = (v.sizes || "S,M,L,XL").split(",").map(s => s.trim()).filter(Boolean);
+  if (!sizes.includes(selectedSize)) selectedSize = sizes.length === 1 ? sizes[0] : null;
+  document.getElementById("mSizes").innerHTML = sizes.map(s => `<button class="chip ${s===selectedSize?'active':''}" data-val="${s}" onclick="pickSize('${s}')">${s}</button>`).join("");
+}
+function pickColor(c) {
+  selectedColor = c;
+  showVariant();
+  document.querySelectorAll("#mColors .chip").forEach(b => b.classList.toggle("active", b.dataset.val === c));
+  updateColorGallery();
+}
+function pickSize(v) {
+  selectedSize = v;
+  document.querySelectorAll("#mSizes .chip").forEach(b => b.classList.toggle("active", b.dataset.val === v));
+}
+function closeModal() { document.getElementById("modalBg").classList.remove("open"); }
+function addToCartFromModal() {
+  if (!currentProduct) return;
+  if (!selectedColor) selectedColor = (currentProduct.colors || "").split(",")[0] || "Стандарт";
+  if (!selectedSize) { tg.showAlert("Выберите размер"); return; }
+  const cp = currentProduct.color_photos || {};
+  const photos = cp[selectedColor] || [currentProduct.photo_url];
+  const cover = photos && photos.length ? photos[0] : currentProduct.photo_url;
+  cart.push({
+    product_id: variantId(),
+    name: currentProduct.name,
+    price: currentVariant().price,
+    price_mdl: currentVariant().price_mdl,
+    price_usd: currentVariant().price_usd,
+    price_eur: currentVariant().price_eur,
+    photo_url: proxyUrl(cover),
+    size: selectedSize,
+    color: selectedColor,
+    selected: true
+  });
+  saveCart(); closeModal();
+}
+async function moveProductCategory() {
+  if (!currentProduct) return;
+  const u = tg.initDataUnsafe?.user;
+  if (!u) return;
+  const category = document.getElementById('moveCategorySelect').value;
+  const res = await fetch('/api/admin/bulk_products', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({user_id:u.id, username:u.username || '', ids:idsOf(currentProduct), action:'move', category})
+  });
+  const d = await res.json();
+  if (d.ok) {
+    closeModal(); await loadCatalog();
+    tg.showAlert('Товар перемещён в раздел «' + category + '»');
+  } else tg.showAlert('Ошибка: ' + (d.error || res.status));
+}
+
+async function deleteProduct() {
+  if (!currentProduct) return;
+  const u = tg.initDataUnsafe?.user;
+  if (!u) return;
+  if (!confirm(currentProduct.color_src ? 'Удалить выбранную расцветку?' : 'Удалить товар?')) return;
+  const res = await fetch('/api/admin/delete_product', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({user_id: u.id, username: u.username || '', product_id: variantId()})
+  });
+  const d = await res.json();
+  if (d.ok) { closeModal(); await loadCatalog(); }
+  else { tg.showAlert('Ошибка: ' + (d.error || res.status)); }
+}
+async function deletePhoto(color, idx) {
+  if (!currentProduct) return;
+  const u = tg.initDataUnsafe?.user;
+  if (!u) return;
+  const res = await fetch('/api/admin/delete_photo', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({user_id: u.id, username: u.username || '', product_id: currentProduct.color_src?.[color]?.[0] ?? currentProduct.id, color: currentProduct.color_src?.[color]?.[1] ?? color, index: idx})
+  });
+  const d = await res.json();
+  if (d.ok && currentProduct.color_src) { closeModal(); await loadCatalog(); return; }
+  if (d.ok) {
+    currentProduct.color_photos = d.color_photos || {};
+    currentProduct.photo_url = d.photo_url || currentProduct.photo_url;
+    currentProduct.colors = d.colors || "";
+    const colors = (currentProduct.colors || "").split(",").filter(Boolean);
+    if (colors.length && !colors.includes(selectedColor)) selectedColor = colors[0];
+    if (d.color_photos && Object.keys(d.color_photos).length) {
+      const keys = Object.keys(d.color_photos);
+      if (!selectedColor || !d.color_photos[selectedColor]) selectedColor = keys[0];
+      document.getElementById("mColors").innerHTML = keys.map((c,i)=>`<button class="chip ${c===selectedColor?'active':''}" data-val="${c}" onclick="pickColor('${c}')">${c}</button>`).join("");
+    }
+    renderAdminPhotos();
+    updateColorGallery();
+    const idxInList = products.findIndex(x => x.id === currentProduct.id);
+    if (idxInList >= 0) products[idxInList].photo_url = "/api/img/" + currentProduct.id + "?v=" + Date.now();
+    renderGrid();
+  } else {
+    tg.showAlert('Ошибка: ' + (d.error || res.status));
+  }
+}
+async function deleteCoverPhoto() {
+  if (!currentProduct) return;
+  const u = tg.initDataUnsafe?.user;
+  if (!u) return;
+  if (!confirm('Удалить главное фото?')) return;
+  const res = await fetch('/api/admin/delete_cover', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({user_id: u.id, username: u.username || '', product_id: currentProduct.id})
+  });
+  const d = await res.json();
+  if (d.ok) { closeModal(); await loadCatalog(); }
+  else { tg.showAlert('Ошибка: ' + (d.error || res.status)); }
+}
+function renderCart() {
+  const box = document.getElementById("cartList"), summary = document.getElementById("cartSummary"), btn = document.getElementById("toCheckoutBtn");
+  if (!cart.length) { box.innerHTML = `<div class="empty">Корзина пуста</div>`; summary.style.display="none"; btn.style.display="none"; return; }
+  box.innerHTML = cart.map((it, idx) => `
+    <div class="cart-row">
+      <img class="cart-thumb" src="${it.photo_url}">
+      <div class="cart-mid">
+        <div class="cart-name">${it.name}</div>
+        <div class="cart-meta">Размер: ${it.size} · Цвет: ${it.color}</div>
+        <div class="cart-price">${fmtMdl(it.price_mdl)} · ${fmtUsd(it.price_usd)} · ${fmtEur(it.price_eur)}</div>
+      </div>
+      <div class="cart-controls">
+        <input class="check" type="checkbox" ${it.selected?'checked':''} onchange="toggleItem(${idx})">
+        <button class="del-x" onclick="removeItem(${idx})">Удалить</button>
+      </div>
+    </div>
+  `).join("");
+  const sel = cart.filter(x=>x.selected);
+  const totalMdl = sel.reduce((s,x)=>s+x.price_mdl,0);
+  const totalUsd = sel.reduce((s,x)=>s+x.price_usd,0);
+  const totalEur = sel.reduce((s,x)=>s+x.price_eur,0);
+  document.getElementById("cartTotal").textContent = fmtMdl(totalMdl);
+  document.getElementById("cartTotalAlt").textContent = fmtUsd(totalUsd) + " · " + fmtEur(totalEur);
+  summary.style.display="block"; btn.style.display="block";
+}
+function toggleItem(i) { cart[i].selected = !cart[i].selected; saveCart(); renderCart(); }
+function removeItem(i) { cart.splice(i,1); saveCart(); renderCart(); }
+function goCheckout() { if (!cart.filter(x=>x.selected).length) { tg.showAlert("Отметьте товары"); return; } showView("checkoutView"); }
+function showCheckoutStep(s) { checkoutStep=s; document.getElementById("checkoutStep1").style.display=s===1?"block":"none"; document.getElementById("checkoutStep2").style.display=s===2?"block":"none"; document.getElementById("stepPill1").classList.toggle("active",s===1); document.getElementById("stepPill2").classList.toggle("active",s===2); }
+function renderCheckout() {
+  const sel=cart.filter(x=>x.selected);
+  document.getElementById("checkoutStep1Items").innerHTML=sel.map(x=>`<div class="summary-line"><span>${x.name} (${x.size}, ${x.color})</span><span>${priceLine(x)}</span></div>`).join("");
+  const totalMdl=sel.reduce((s,x)=>s+x.price_mdl,0), totalUsd=sel.reduce((s,x)=>s+x.price_usd,0), totalEur=sel.reduce((s,x)=>s+x.price_eur,0);
+  const totalText=`${fmtMdl(totalMdl)} · ${fmtUsd(totalUsd)} · ${fmtEur(totalEur)}`;
+  document.getElementById("checkoutStep1Total").textContent=totalText;
+  document.getElementById("checkoutTotal").textContent=totalText;
+}
+function checkoutBack() { if (checkoutStep===2) showCheckoutStep(1); else showView("cartView"); }
+function goPaymentStep() { const f=document.getElementById("fio").value.trim(), p=document.getElementById("phone").value.trim(), a=document.getElementById("address").value.trim(); if(f.length<5){tg.showAlert("Введите ФИО");return;} if(p.replace(/\D/g,"").length<8){tg.showAlert("Неверный телефон");return;} if(a.length<3){tg.showAlert("Введите город");return;} if(document.getElementById("street").value.trim().length<3){tg.showAlert("Введите улицу");return;} if(document.getElementById("postcode").value.trim().length<4){tg.showAlert("Введите почтовый индекс");return;} showCheckoutStep(2); }
+function copyPay() { navigator.clipboard?.writeText("4028120410614156").then(()=>tg.showAlert("Скопировано")); }
+function onReceiptSelected(inp) { const file=inp.files[0]; if(!file)return; receiptName=file.name; receiptMime=file.type||"image/jpeg"; const r=new FileReader(); r.onload=()=>{ receiptBase64=r.result; document.getElementById("receiptFileName").textContent=receiptName; document.getElementById("receiptPreviewMedia").innerHTML=receiptMime.startsWith("image/")?`<img src="${receiptBase64}">`:`<div style="width:42px;height:42px;display:flex;align-items:center;justify-content:center;background:#2a2a30;border-radius:6px;font-size:10px;">PDF</div>`; document.getElementById("receiptPreview").style.display="flex"; }; r.readAsDataURL(file); }
+function removeReceipt() { receiptBase64=""; document.getElementById("receiptInput").value=""; document.getElementById("receiptPreview").style.display="none"; }
+async function submitOrder(btn) {
+  if(!receiptBase64){tg.showAlert("Прикрепите чек");return;}
+  const user=tg.initDataUnsafe?.user; if(!user){tg.showAlert("Откройте из бота");return;}
+  const selected=cart.filter(x=>x.selected); btn.disabled=true; btn.textContent="Отправляем...";
+  try {
+    const res=await fetch("/api/checkout?v="+Date.now(),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({user_id:user.id,username:user.username||"",first_name:user.first_name||"",full_name:document.getElementById("fio").value.trim(),phone:document.getElementById("phone").value.trim(),address:document.getElementById("address").value.trim(),comment:document.getElementById("comment").value.trim(),street:document.getElementById("street").value.trim(),postcode:document.getElementById("postcode").value.trim(),items:selected.map(x=>({product_id:x.product_id,size:x.size,color:x.color})),receipt_base64:receiptBase64,receipt_mime:receiptMime,receipt_filename:receiptName})});
+    const data=await res.json();
+    if(!res.ok||!data.ok){btn.disabled=false;btn.textContent="Подтвердить заказ";tg.showAlert("Ошибка: "+(data.error||res.status));return;}
+    cart=cart.filter(x=>!x.selected); saveCart(); document.getElementById("successOrderId").textContent="#"+data.order_id; showView("successView");
+  } catch(e){btn.disabled=false;btn.textContent="Подтвердить заказ";tg.showAlert("Сеть: "+e);}
+}
+function afterSuccess(){removeReceipt();showView("catalogView");}
+function openOrdersFromSuccess(){removeReceipt();showView("ordersView");loadMyOrders();}
+function statusColor(st){return{"Принят":"#3b82f6","Оформление":"#6366f1","Отправка":"#0ea5e9","Отправлен":"#06b6d4","В пути":"#2563eb","Доставлен":"#22c55e"}[st]||"#8e8e98";}
+async function loadMyOrders(){
+  const user=tg.initDataUnsafe?.user; if(!user)return;
+  const box=document.getElementById("ordersList"); box.innerHTML="Загрузка...";
+  const res=await fetch(`/api/my_orders?user_id=${user.id}&v=${Date.now()}`); if(!res.ok){box.innerHTML=`<div class="empty">Откройте приложение заново из бота</div>`;return;} const orders=await res.json();
+  if(!orders.length){box.innerHTML=`<div class="empty">Заказов нет</div>`;return;}
+  box.innerHTML=orders.map(o=>`<div class="order-card"><div class="order-head"><b>Заказ #${o.id}</b><span class="status-badge" style="background:${statusColor(o.status)}">${o.status}</span></div><div style="font-size:11px;color:var(--muted);margin-bottom:8px;">${o.created_at}</div>${o.items.map(it=>`<div style="display:flex;justify-content:space-between;font-size:13px;padding:4px 0;border-bottom:1px solid #1e1e25;"><span>${it.name} (${it.size}, ${it.color})</span><span>${priceLine(it)}</span></div>`).join("")}<div style="display:flex;justify-content:space-between;margin-top:8px;"><small>Срок: ${o.eta}</small><b>${fmtMdl(o.total_mdl)} · ${fmtUsd(o.total_usd)} · ${fmtEur(o.total_eur)}</b></div></div>`).join("");
+}
+loadCatalog();
+</script>
+</body>
+</html>
+"""
+
+
+async def handle_index(request):
+    html = (
+        MINI_APP_HTML
+        .replace("__REVIEWS_URL__", REVIEWS_URL)
+        .replace("__SUPPORT_URL__", SUPPORT_URL)
+        .replace("__CONTACTS_URL__", CONTACTS_URL)
+        .replace("__ADMIN_ID__", "0")
+        .replace("__ADMIN_USERNAME__", "")
+        .replace("__PAYMENT_JSON__", json.dumps(PAYMENT_DETAILS, ensure_ascii=False))
+        .replace("__ETA_TEXT__", ETA_TEXT)
+    )
+    return web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+async def handle_health(request):
+    return web.Response(text="ok")
+
+
+_emoji_cache: dict = {}
+
+
+async def handle_custom_emoji(request):
+    key = request.query.get("e", "catalog")
+    if key not in EMOJI_IDS:
+        raise web.HTTPNotFound()
+    try:
+        if key not in _emoji_cache:
+            async with ClientSession() as session:
+                async with session.post(f"https://api.telegram.org/bot{BOT_TOKEN}/getCustomEmojiStickers",
+                                        json={"custom_emoji_ids": [EMOJI_IDS[key]]}, timeout=15) as resp:
+                    st = (await resp.json())["result"][0]
+                tg_file = await bot.get_file((st.get("thumbnail") or {}).get("file_id") or st["file_id"])
+                async with session.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{tg_file.file_path}", timeout=15) as resp:
+                    img = Image.open(io.BytesIO(await resp.read())).convert("RGBA")
+            if st.get("needs_repainting"):
+                blue = Image.new("RGBA", img.size, (96, 165, 250, 255))
+                blue.putalpha(img.getchannel("A"))
+                img = blue
+            out = io.BytesIO()
+            img.save(out, "PNG")
+            _emoji_cache[key] = out.getvalue()
+        return web.Response(body=_emoji_cache[key], content_type="image/png", headers={"Cache-Control": "public,max-age=86400"})
+    except Exception as e:
+        log.warning(f"custom emoji {key}: {type(e).__name__}")
+        raise web.HTTPNotFound()
+
+
+async def proxy_image_response(img_url: str):
+    img_url = str(img_url or "").strip()
+    if img_url.startswith("tg:"):
+        fid = img_url[3:]
+        try:
+            if fid in img_cache:
+                body, ctype = img_cache[fid]
+            else:
+                tg_file = await bot.get_file(fid)
+                async with ClientSession() as session:
+                    async with session.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{tg_file.file_path}") as resp:
+                        body = await resp.read()
+                        ctype = resp.content_type or "image/jpeg"
+                        img_cache[fid] = (body, ctype)
+            return web.Response(body=body, content_type=ctype, headers={"Cache-Control": "public, max-age=86400"})
+        except Exception:
+            raise web.HTTPNotFound()
+
+    img_url = normalize_img(img_url)
+    if not img_url.startswith("http"):
+        raise web.HTTPNotFound()
+
+    no_scheme = img_url.replace("https://", "").replace("http://", "")
+    proxies = [
+        f"https://images.weserv.nl/?url={quote(no_scheme)}&w=800",
+        f"https://wsrv.nl/?url={quote(img_url, safe='')}&w=800",
+        f"https://api.codetabs.com/v1/proxy?quest={quote(img_url, safe='')}",
+    ]
+    for proxied in proxies:
+        try:
+            async with ClientSession() as session:
+                async with session.get(proxied, timeout=10) as resp:
+                    ctype = resp.content_type or ""
+                    if resp.status == 200 and ctype.startswith("image/"):
+                        body = await resp.read()
+                        if len(body) > 1000:
+                            return web.Response(body=body, content_type=ctype, headers={"Cache-Control": "public, max-age=86400"})
+        except Exception:
+            pass
+
+    store_match = re.search(r"photo\.yupoo\.com/([^/]+)/", img_url)
+    store = store_match.group(1) if store_match else "vx798134596"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+        "Referer": f"https://{store}.x.yupoo.com/",
+    }
+    try:
+        async with ClientSession(headers=headers) as session:
+            async with session.get(img_url, timeout=10) as resp:
+                ctype = resp.content_type or ""
+                if resp.status == 200 and ctype.startswith("image/"):
+                    body = await resp.read()
+                    if len(body) > 1000:
+                        return web.Response(body=body, content_type=ctype, headers={"Cache-Control": "public, max-age=86400"})
+    except Exception:
+        pass
+    raise web.HTTPBadGateway(text="Image unavailable")
+
+
+def verify_init_data(init_data: str, max_age: int = 86400):
+    """Проверяет подпись Telegram Mini App. Возвращает пользователя или None."""
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        got = pairs.pop("hash")
+        check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        if not hmac.compare_digest(hmac.new(secret, check.encode(), hashlib.sha256).hexdigest(), got):
+            return None
+        if time.time() - int(pairs["auth_date"]) > max_age:
+            return None
+        user = json.loads(pairs["user"])
+        user["id"] = int(user["id"])
+        return user
+    except Exception:
+        return None
+
+
+@web.middleware
+async def auth_middleware(request, handler):
+    path = request.path
+    admin = path.startswith("/api/admin/")
+    if admin or path in ("/api/favorites", "/api/favorites/toggle", "/api/my_orders", "/api/checkout"):
+        user = verify_init_data(request.headers.get("X-Init-Data", ""))
+        if not user:
+            return web.json_response({"ok": False, "error": "Откройте приложение заново из бота"}, status=401)
+        if admin and not is_admin_data({"user_id": user["id"], "username": user.get("username")}):
+            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
+        request["user"] = user
+    return await handler(request)
+
+
+async def handle_gimg(request):
+    u = request.query.get("u", "")
+    if u.startswith("/api/img/"):
+        raise web.HTTPFound(u)
+    if u.startswith("tg:"):
+        async with pool.acquire() as con:
+            known = await con.fetchval("SELECT 1 FROM products WHERE photo_url=$1 OR strpos(COALESCE(color_photos,''), $2) > 0 LIMIT 1", u, f'"{u}"')
+        if not known:
+            raise web.HTTPNotFound()
+    elif urlparse(normalize_img(u)).hostname != "photo.yupoo.com":
+        raise web.HTTPNotFound()
+    return await proxy_image_response(u)
+
+
+CATALOG_LIMIT = int(os.getenv("CATALOG_LIMIT", "100000"))  # максимум товаров в магазине
+CATALOG_TTL = 300  # секунд живёт кэш
+catalog_cache = {"time": 0.0, "bodies": None}
+catalog_lock = asyncio.Lock()
+
+
+@web.middleware
+async def catalog_reset_middleware(request, handler):
+    response = await handler(request)
+    if request.path.startswith("/api/admin/"):
+        catalog_cache["bodies"] = None  # админ что-то поменял
+    return response
+
+
+async def get_catalog_bodies():
+    async with catalog_lock:
+        loop = asyncio.get_running_loop()
+        if catalog_cache["bodies"] is None or loop.time() - catalog_cache["time"] > CATALOG_TTL:
+            async with pool.acquire() as con:
+                rows = await con.fetch(
+                    "SELECT id,category,name,description,price,price_cny,sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur FROM products WHERE active=1 ORDER BY (source='yupoo') DESC, id DESC LIMIT $1",
+                    CATALOG_LIMIT,
+                )
+            catalog_cache["bodies"] = await loop.run_in_executor(None, build_catalog, rows)
+            catalog_cache["time"] = loop.time()
+        return catalog_cache["bodies"]
+
+
+def build_catalog(rows):
+    data = []
+    for r in rows:
+        cp_check = {}
+        try:
+            cp_check = json.loads(r["color_photos"] or "{}")
+        except Exception:
+            cp_check = {}
+        has_photo = bool((r["photo_url"] and str(r["photo_url"]).startswith("http")) or (r["photo_id"] and r["photo_id"] != DEFAULT_PHOTO_ID) or any(v for arr in cp_check.values() if isinstance(arr, list) for v in arr))
+        if not has_photo:
+            continue
+        pb = product_bundle(r)
+        cp = {}
+        if r["color_photos"]:
+            try:
+                cp = json.loads(r["color_photos"])
+            except Exception:
+                cp = {}
+        supplier = r["source"] == "yupoo" and r["album_id"] != "hoodie_main"
+        name = model_name(r["name"]) if supplier else public_name(r["name"])
+        name = english_name(name, r["category"], r["id"])
+        title = merge_title(r["category"], f"{r['name']} {name}", r["description"] or "")
+        if title:
+            key = (r["category"], "merge", title)
+        elif supplier or (r["category"] == "Обувь" and shoe_model(name)):
+            key = variant_key(r["category"], name)
+        else:
+            key = None
+        if r["title"]:
+            title, key = r["title"], (r["category"], "title", r["title"].lower())
+        data.append({
+            "_manual": r["title"],
+            "_key": key,
+            "_title": title,
+            "id": r["id"],
+            "category": r["category"],
+            "name": name,
+            "description": (f"Model: {name}" if supplier or re.search(CJK_CYR_RE, r["description"] or "")
+                            else f"Model: {name}. {r['description'] or ''}".strip()),
+            **pb,
+            "sizes": normalize_sizes(r["category"], r["sizes"]),
+            "size_type": get_size_type(r["category"]),
+            "colors": r["colors"],
+            "color_photos": cp,
+            "photo_url": f"/api/img/{r['id']}",
+        })
+    data = group_variants(data)
+    total = sum(len(x["ids"]) for x in data)
+    photos = {}
+    for x in data:
+        cp = x.pop("color_photos", None) or {}
+        x["n"] = sum(len(v) for v in cp.values()) or 1
+        photos[x["id"]] = json.dumps(cp)
+    bodies = {admin: gzip.compress(json.dumps({"items": data, "total": total, "is_admin": admin}).encode(), 5)
+              for admin in (False, True)}
+    bodies["photos"] = photos
+    return bodies
+
+
+async def handle_product_api(request):
+    bodies = await get_catalog_bodies()
+    cp = bodies["photos"].get(int(request.match_info["pid"]), "{}")
+    return web.Response(text=cp, content_type="application/json")
+
+
+async def handle_catalog_api(request):
+    bodies = await get_catalog_bodies()
+    user = verify_init_data(request.headers.get("X-Init-Data", "")) or {}
+    admin = bool(is_admin_data({"user_id": user.get("id", 0), "username": user.get("username") or ""}))
+    return web.Response(body=bodies[admin], content_type="application/json",
+                        headers={"Content-Encoding": "gzip"})
+
+
+async def handle_img(request):
+    pid = int(request.match_info["pid"])
+    async with pool.acquire() as con:
+        row = await con.fetchrow("SELECT photo_id, photo_url FROM products WHERE id=$1", pid)
+    if row and row["photo_url"]:
+        return await proxy_image_response(row["photo_url"])
+
+    photo_id = row["photo_id"] if row else None
+    if not photo_id:
+        raise web.HTTPNotFound()
+    try:
+        if photo_id in img_cache:
+            body, ctype = img_cache[photo_id]
+        else:
+            tg_file = await bot.get_file(photo_id)
+            url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{tg_file.file_path}"
+            async with ClientSession() as session:
+                async with session.get(url) as resp:
+                    body = await resp.read()
+                    ctype = resp.content_type or "image/jpeg"
+                    img_cache[photo_id] = (body, ctype)
+        return web.Response(body=body, content_type=ctype, headers={"Cache-Control": "public, max-age=86400"})
+    except Exception:
+        raise web.HTTPBadGateway(text="Image unavailable")
+
+
+async def handle_admin_move_category(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad json"}, status=400)
+    if not is_admin_data(data):
+        return web.json_response({"ok": False, "error": "forbidden"}, status=403)
+    pid = int(data.get("product_id") or 0)
+    category = str(data.get("category") or "")
+    if not pid or category not in CATEGORIES:
+        return web.json_response({"ok": False, "error": "invalid product/category"}, status=400)
+    async with pool.acquire() as con:
+        result = await con.execute("UPDATE products SET category=$1, category_manual=TRUE WHERE id=$2", category, pid)
+    if result.endswith("0"):
+        return web.json_response({"ok": False, "error": "product not found"}, status=404)
+    return web.json_response({"ok": True, "category": category})
+
+
+async def handle_admin_delete_product(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad json"}, status=400)
+    if not is_admin_data(data):
+        return web.json_response({"ok": False, "error": "forbidden"}, status=403)
+    pid = int(data.get("product_id") or 0)
+    if not pid:
+        return web.json_response({"ok": False, "error": "no id"}, status=400)
+    async with pool.acquire() as con:
+        await con.execute("DELETE FROM products WHERE id=$1", pid)
+    return web.json_response({"ok": True})
+
+
+async def handle_admin_delete_photo(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad json"}, status=400)
+    if not is_admin_data(data):
+        return web.json_response({"ok": False, "error": "forbidden"}, status=403)
+    pid = int(data.get("product_id") or 0)
+    color = str(data.get("color") or "")
+    idx = int(data.get("index", -1))
+    if not pid or not color or idx < 0:
+        return web.json_response({"ok": False, "error": "bad params"}, status=400)
+    async with pool.acquire() as con:
+        row = await con.fetchrow("SELECT color_photos FROM products WHERE id=$1", pid)
+        if not row or not row["color_photos"]:
+            return web.json_response({"ok": False, "error": "not found"}, status=404)
+        cp = json.loads(row["color_photos"])
+        if color not in cp or idx >= len(cp[color]):
+            return web.json_response({"ok": False, "error": "bad index"}, status=400)
+        cp[color].pop(idx)
+        if not cp[color]:
+            del cp[color]
+        new_cover = ""
+        for arr in cp.values():
+            if arr:
+                new_cover = arr[0]
+                break
+        colors_str = ",".join(cp.keys())
+        await con.execute(
+            "UPDATE products SET color_photos=$1, photo_url=$2, colors=$3, photos_manual=TRUE WHERE id=$4",
+            json.dumps(cp, ensure_ascii=False), new_cover, colors_str, pid
+        )
+    return web.json_response({"ok": True, "color_photos": cp, "photo_url": new_cover, "colors": colors_str})
+
+
+async def handle_admin_delete_cover(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad json"}, status=400)
+    if not is_admin_data(data):
+        return web.json_response({"ok": False, "error": "forbidden"}, status=403)
+    pid = int(data.get("product_id") or 0)
+    if not pid:
+        return web.json_response({"ok": False, "error": "no id"}, status=400)
+    async with pool.acquire() as con:
+        row = await con.fetchrow("SELECT color_photos, photo_url FROM products WHERE id=$1", pid)
+        if not row:
+            return web.json_response({"ok": False, "error": "not found"}, status=404)
+        cp = json.loads(row["color_photos"]) if row["color_photos"] else {}
+        if cp:
+            first_color = next(iter(cp.keys()))
+            if cp[first_color]:
+                cp[first_color].pop(0)
+                if not cp[first_color]:
+                    del cp[first_color]
+        new_cover = ""
+        for arr in cp.values():
+            if arr:
+                new_cover = arr[0]
+                break
+        colors_str = ",".join(cp.keys())
+        await con.execute(
+            "UPDATE products SET color_photos=$1, photo_url=$2, colors=$3, photos_manual=TRUE WHERE id=$4",
+            json.dumps(cp, ensure_ascii=False), new_cover, colors_str, pid
+        )
+    return web.json_response({"ok": True})
+
+
+async def admin_json(request):
+    try:
+        data = await request.json()
+        pid = int(data.get("product_id") or 0)
+    except Exception:
+        return None, 0
+    return (data, pid) if is_admin_data(data) else (None, 0)
+
+
+def fail(text: str):
+    return web.json_response({"ok": False, "error": text}, status=400)
+
+
+async def handle_admin_add_photo(request):
+    data, pid = await admin_json(request)
+    if not pid:
+        return fail("Нет доступа или товара")
+    try:
+        body = base64.b64decode(str(data.get("image") or "").split(",", 1)[-1])
+    except Exception:
+        body = b""
+    if not body:
+        return fail("Пустой файл")
+    uid = request["user"]["id"]
+    try:
+        msg = await bot.send_photo(uid, InputFile(io.BytesIO(body), filename="photo.jpg"), disable_notification=True)
+    except Exception:
+        log.exception("add_photo")
+        return fail("Не удалось загрузить фото в Telegram")
+    url = f"tg:{msg.photo[-1].file_id}"
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+    if not await append_photos(pid, str(data.get("color") or ""), [url], 20):
+        return fail("Фото не добавлено: не больше 20 на цвет")
+    return web.json_response({"ok": True, "added": 1})
+
+
+async def handle_admin_add_album(request):
+    data, pid = await admin_json(request)
+    if not pid:
+        return fail("Нет доступа или товара")
+    url = str(data.get("url") or "").strip()
+    host = urlparse(url).hostname or ""
+    if not host.endswith(".x.yupoo.com") or not re.search(r"/albums/\d+", url):
+        return fail("Нужна ссылка на один альбом Yupoo")
+    html, _, _ = await fetch_text_parallel(url)
+    photos = ordered_album_photos(html)
+    if not photos:
+        return fail("Сайт не отдал фото, попробуйте позже")
+    added = await append_photos(pid, str(data.get("color") or ""), photos, 10)
+    if not added:
+        return fail("Новых фото нет или в этом цвете уже 10")
+    return web.json_response({"ok": True, "added": added})
+
+
+async def handle_admin_edit_product(request):
+    data, _ = await admin_json(request)
+    if data is None:
+        return fail("Нет доступа")
+    try:
+        ids = [int(x) for x in data.get("ids") or []]
+        eur = float(str(data.get("price_eur") or 0).replace(",", "."))
+    except Exception:
+        return fail("Проверьте цену")
+    name = re.sub(r"[<>\"'`&]", "", str(data.get("name") or "")).strip()[:120]
+    if not ids or not (name or 0 < eur < 100000):
+        return fail("Нечего менять")
+    async with pool.acquire() as con:
+        if name:
+            await con.execute("UPDATE products SET title=$1 WHERE id=ANY($2::bigint[])", name, ids)
+        if 0 < eur < 100000:
+            await con.execute("UPDATE products SET fixed_eur=$1 WHERE id=ANY($2::bigint[])", eur, ids)
+    return web.json_response({"ok": True})
+
+
+async def _send_file_get_id(chat_id: int, file_bytes: bytes, filename: str, mime: str, caption: str = ""):
+    bio = io.BytesIO(file_bytes); bio.name = filename
+    if mime.startswith("image/"):
+        try:
+            msg = await bot.send_photo(chat_id, InputFile(bio, filename=filename), caption=caption)
+            return msg, msg.photo[-1].file_id, "photo"
+        except Exception:
+            bio = io.BytesIO(file_bytes); bio.name = filename
+    msg = await bot.send_document(chat_id, InputFile(bio, filename=filename), caption=caption)
+    return msg, msg.document.file_id, "document"
+
+
+async def handle_checkout_api(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad json"}, status=400)
+    user = request["user"]
+    uid = user["id"]
+    data.update(user_id=uid, username=user.get("username", ""), first_name=user.get("first_name", ""))
+    if time.time() - LAST_ORDER.get(uid, 0) < 30:
+        return web.json_response({"ok": False, "error": "Подождите 30 секунд и повторите"}, status=429)
+    if len(data.get("items") or []) > 30:
+        return web.json_response({"ok": False, "error": "Не больше 30 товаров в заказе"}, status=400)
+    full_name = str(data.get("full_name") or "").strip()[:150]
+    phone = str(data.get("phone") or "").strip()[:30]
+    address = str(data.get("address") or "").strip()[:200]
+    comment = str(data.get("comment") or "").strip()[:1000]
+    receipt_b64 = str(data.get("receipt_base64") or "")
+    receipt_mime = str(data.get("receipt_mime") or "image/jpeg")
+    receipt_name = str(data.get("receipt_filename") or "receipt.jpg")
+    if len(full_name) < 5 or not 8 <= len(re.sub(r"\D","",phone)) <= 15 or len(address) < 3:
+        return web.json_response({"ok": False, "error": "Проверьте поля"}, status=400)
+    street = str(data.get("street") or "").strip()[:200]
+    postcode = str(data.get("postcode") or "").strip()[:20]
+    if len(street) < 3 or len(postcode) < 4:
+        return web.json_response({"ok": False, "error": "Укажите улицу и индекс"}, status=400)
+    if "," in receipt_b64:
+        receipt_b64 = receipt_b64.split(",", 1)[1]
+    try:
+        file_bytes = base64.b64decode(receipt_b64)
+    except Exception:
+        return web.json_response({"ok": False, "error": "Битый чек"}, status=400)
+
+    LAST_ORDER[uid] = time.time()
+    valid_items, total = [], 0
+    async with pool.acquire() as con:
+        await con.execute("INSERT INTO users(user_id,username,first_name) VALUES($1,$2,$3) ON CONFLICT(user_id) DO UPDATE SET username=EXCLUDED.username, first_name=EXCLUDED.first_name", uid, data.get("username") or "", data.get("first_name") or "")
+        for it in data.get("items") or []:
+            pid = int(it.get("product_id") or 0)
+            size, color = (re.sub(r"[<>\"'`&]", "", str(it.get(k, ""))).strip()[:30] for k in ("size", "color"))
+            p = await con.fetchrow("SELECT id,category,name,price,price_cny,source,album_id,photo_url,title,fixed_eur FROM products WHERE id=$1 AND active=1", pid)
+            if p and size and color:
+                pb = product_bundle(p)
+                valid_items.append({"product_id":p["id"],"name":p["title"] or english_name(model_name(p["name"]) if p["source"] == "yupoo" else public_name(p["name"]), p["category"], p["id"]),"price":pb["price"],"price_mdl":pb["price_mdl"],"price_usd":pb["price_usd"],"price_eur":pb["price_eur"],"size":size,"color":color,"link":product_link(p["id"], color),"yupoo":yupoo_link(p["album_id"], p["photo_url"])})
+                total += pb["price"]
+    if not valid_items:
+        return web.json_response({"ok": False, "error": "Пустая корзина"}, status=400)
+
+    async with pool.acquire() as con:
+        found = await con.fetch("SELECT user_id FROM admins UNION SELECT user_id FROM users WHERE lower(username)=$1", ADMIN_USERNAME)
+    admin_ids = set(ADMIN_IDS) | {int(x["user_id"]) for x in found} | ({ADMIN_ID} if ADMIN_ID else set())
+
+    receipt_file_id, receipt_type, first_admin = "", "photo", None
+    first_msg = None
+    for aid in admin_ids:
+        try:
+            msg, receipt_file_id, receipt_type = await _send_file_get_id(aid, file_bytes, receipt_name, receipt_mime, caption="🧾 Чек нового заказа")
+            first_admin, first_msg = aid, msg.message_id
+            break
+        except Exception:
+            log.exception(f"Чек админу {aid}")
+    if not receipt_file_id:
+        try:
+            msg, receipt_file_id, receipt_type = await _send_file_get_id(uid, file_bytes, receipt_name, receipt_mime)
+            await bot.delete_message(uid, msg.message_id)
+        except Exception:
+            log.exception("Ошибка чека")
+
+    async with pool.acquire() as con:
+        order_id = await con.fetchval("""
+            INSERT INTO orders(user_id,items,total,full_name,phone,address,comment,receipt_file_id,receipt_type,status,created_at,postcode,street)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'Принят',$10,$11,$12) RETURNING id
+        """, uid, json.dumps(valid_items, ensure_ascii=False), total, full_name, phone, address, comment, receipt_file_id, receipt_type, datetime.now(MD_TZ).strftime("%Y-%m-%d %H:%M:%S"), postcode, street)
+        row = await con.fetchrow(ORDER_SQL, order_id)
+
+    for aid in admin_ids:
+        try:
+            await send_order_card(aid, row, receipt_msg_id=first_msg if aid == first_admin else None)
+        except Exception:
+            log.exception(f"Заказ админу {aid}")
+
+    try:
+        await send_rich(uid, f"✅ <b>Заказ #{order_id} принят</b>. Срок доставки: <b>{ETA_TEXT}</b>.\n\n" + HELP_TEXT)
+    except Exception:
+        pass
+    return web.json_response({"ok": True, "order_id": order_id})
+
+
+async def start_web_server():
+    app = web.Application(client_max_size=15 * 1024 * 1024, middlewares=[auth_middleware, catalog_reset_middleware])
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/health", handle_health)
+    app.router.add_get("/api/custom_emoji", handle_custom_emoji)
+    app.router.add_get("/api/catalog", handle_catalog_api)
+    app.router.add_get("/api/product/{pid}", handle_product_api)
+    app.router.add_get("/api/favorites", handle_favorites_api)
+    app.router.add_post("/api/favorites/toggle", handle_favorites_toggle)
+    app.router.add_post("/api/admin/bulk_products", handle_admin_bulk_products)
+    app.router.add_get("/api/my_orders", handle_my_orders_api)
+    app.router.add_post("/api/checkout", handle_checkout_api)
+    app.router.add_get("/api/img/{pid}", handle_img)
+    app.router.add_get("/api/gimg", handle_gimg)
+    app.router.add_post("/api/admin/move_category", handle_admin_move_category)
+    app.router.add_post("/api/admin/delete_product", handle_admin_delete_product)
+    app.router.add_post("/api/admin/delete_photo", handle_admin_delete_photo)
+    app.router.add_post("/api/admin/delete_cover", handle_admin_delete_cover)
+    app.router.add_post("/api/admin/add_photo", handle_admin_add_photo)
+    app.router.add_post("/api/admin/add_album", handle_admin_add_album)
+    app.router.add_post("/api/admin/edit_product", handle_admin_edit_product)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    return runner
+
+
+async def setup_menu_button(url: str):
+    try:
+        await bot.set_chat_menu_button(menu_button=types.MenuButtonWebApp(text="🛍 Магазин", web_app=WebAppInfo(url=url)))
+    except Exception:
+        pass
+
+
+async def main():
+    global pool
+    if not BOT_TOKEN or not DATABASE_URL:
+        raise RuntimeError("Нет BOT_TOKEN или DATABASE_URL")
+
+    runner = await start_web_server()
+    asyncio.create_task(fetch_fx_rates())
+
+    pool = await asyncpg.create_pool(
+        DATABASE_URL.strip().strip('"').strip("'"),
+        min_size=1, max_size=5,
+        max_inactive_connection_lifetime=60,
+        statement_cache_size=0
+    )
+    await init_db()
+    await bot.delete_webhook(drop_pending_updates=True)
+
+    full_url = webapp_full_url()
+    if full_url.startswith("https://"):
+        await setup_menu_button(full_url)
+
+    while True:
+        try:
+            await bot.delete_webhook(drop_pending_updates=True)
+            await dp.start_polling()
+        except Exception as e:
+            log.error(f"Polling error: {e}")
+            await asyncio.sleep(5)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception as e:
+        logging.exception(f"Fatal: {e}")
+        raise
