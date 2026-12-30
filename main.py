@@ -1971,12 +1971,20 @@ async def add_album_photos(url: str, message: types.Message, sub: str):
     for r in rows:
         parts = r["album_id"].split(":")
         if parts[1] in album_ids:
-            by_album.setdefault(parts[1], []).append((r, int(parts[2]) if len(parts) > 2 else None))
+            by_album.setdefault(parts[1], []).append(r)
+
+    unique = []
+    ambiguous = 0
+    for aid, cards in by_album.items():
+        if len(cards) == 1 and cards[0]["album_id"] == f"yupoo_album:{aid}":
+            unique.append((aid, cards[0]))
+        else:
+            ambiguous += 1
 
     updated = skipped = errors = 0
     limit = asyncio.Semaphore(4)
 
-    async def handle(aid, items):
+    async def handle(aid, r):
         nonlocal updated, skipped, errors
         try:
             async with limit:
@@ -1987,73 +1995,65 @@ async def add_album_photos(url: str, message: types.Message, sub: str):
             preview = (message.text or "").startswith("/preview")
             album_title = extract_album_page_info(html, aid, sub)[0]
             dims = measurements(album_description("", album_title, html))
+            if r["photos_manual"]:
+                skipped += 1
+                return
 
+            try:
+                cp = json.loads(r["color_photos"] or "{}")
+            except Exception:
+                skipped += 1
+                return
+            key = next((k for k, v in cp.items() if v), "Стандарт")
+            if not cp.get(key):
+                cp[key] = [r["photo_url"]] if r["photo_url"] else []
+            have = [u for arr in cp.values() for u in arr]
+            seen = {photo_key(u) for u in have}
+            if len(cp) > 1:
+                skipped += 1
+                return
+            extra = select_photos([u for u in photos if photo_key(u) not in seen], html)
+            room = max(0, MAX_PHOTOS_PER_COLOR - len(have))
+            if len(extra) > room and room:
+                extra = [extra[round(i * (len(extra)-1) / max(1, room-1))] for i in range(room)]
+            extra = extra[:room]
+            desc = r["description"]
+            if dims and not measurements(desc):
+                desc = ((desc or "") + " " + dims).strip()
+            if not extra and desc == r["description"]:
 
-
-
-
-            # в альбоме с несколькими товарами у каждого своя часть фото
-            count = max((i for _, i in items if i is not None), default=0) + 1
-            chunk = len(photos) // count
-            for r, idx in items:
-                if r["photos_manual"]:
-                    skipped += 1
-                    continue
-                own = photos if idx is None else photos[idx * chunk:None if idx == count - 1 else (idx + 1) * chunk]
-                try:
-                    cp = json.loads(r["color_photos"] or "{}")
-                except Exception:
-                    skipped += 1
-                    continue
-                key = next((k for k, v in cp.items() if v), "Стандарт")
-                if not cp.get(key):
-                    cp[key] = [r["photo_url"]] if r["photo_url"] else []
-                have = [u for arr in cp.values() for u in arr]
-                seen = {photo_key(u) for u in have}
-                if len(cp) > 1:
-                    skipped += 1
-                    continue
-                extra = select_photos([u for u in own if photo_key(u) not in seen], html)
-                room = max(0, MAX_PHOTOS_PER_COLOR - len(have))
-                if len(extra) > room and room:
-                    extra = [extra[round(i * (len(extra)-1) / max(1, room-1))] for i in range(room)]
-                extra = extra[:room]
-                desc = r["description"]
-                if idx is None and dims and not measurements(desc):
-                    desc = ((desc or "") + " " + dims).strip()
-                if not extra and desc == r["description"]:
-
-                    skipped += 1
-                    continue
-                cp[key] += extra
-                if preview:
-                    updated += 1
-                    continue
-                async with pool.acquire() as con:
-                    result = await con.execute(
-                        """UPDATE products SET color_photos=$1, description=$2 WHERE id=$3
-                           AND NOT photos_manual AND color_photos IS NOT DISTINCT FROM $4
-                           AND description IS NOT DISTINCT FROM $5""",
-                        json.dumps(cp, ensure_ascii=False), desc, r["id"], r["color_photos"], r["description"])
-                if result == "UPDATE 0":
-                    skipped += 1
-                    continue
-
-
-
+                skipped += 1
+                return
+            cp[key] += extra
+            if preview:
                 updated += 1
+                return
+            async with pool.acquire() as con:
+                result = await con.execute(
+                    """UPDATE products SET color_photos=$1, description=$2 WHERE id=$3
+                       AND NOT photos_manual AND color_photos IS NOT DISTINCT FROM $4
+                       AND description IS NOT DISTINCT FROM $5 AND album_id=$6
+                       AND NOT EXISTS (SELECT 1 FROM products sibling WHERE sibling.id <> $3
+                           AND split_part(sibling.album_id, ':', 1) = 'yupoo_album'
+                           AND split_part(sibling.album_id, ':', 2) = $7)""",
+                    json.dumps(cp, ensure_ascii=False), desc, r["id"], r["color_photos"], r["description"], r["album_id"], aid)
+            if result == "UPDATE 0":
+                skipped += 1
+                return
+
+            updated += 1
         except Exception as e:
             log.warning(f"add_album_photos {aid}: {e}")
             errors += 1
 
-    await run_album_batches(list(by_album.items()), lambda pair: handle(*pair))
+    await run_album_batches(unique, lambda pair: handle(*pair))
     if not by_album:
         await message.reply("⚠️ Ни один товар не связан с этим альбомом. Откройте карточку товара в приложении "
                             "и вставьте эту ссылку в блоке «Админ»: фото добавятся именно к нему.")
         return
     await message.reply(
         f"✅ Готово.\nАльбомов на сайте: <b>{len(album_ids)}</b>\n{'Будет обновлено' if (message.text or '').startswith('/preview') else 'Обновлено'}: <b>{updated}</b>\n"
-        f"Без изменений: <b>{skipped}</b>\nОшибок: <b>{errors}</b>"
+        f"Пропущено неоднозначных альбомов: <b>{ambiguous}</b>\nБез изменений: <b>{skipped}</b>\nОшибок: <b>{errors}</b>"
     )
 
 
