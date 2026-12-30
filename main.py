@@ -48,7 +48,7 @@ except Exception:
 PRICE_RE = r"(\d+(?:[.,]\d+)?)\s*(?:Y(?![A-Za-z0-9])|¥|￥|元|CNY)|[¥￥]\s*(\d+(?:[.,]\d+)?)"
 STRIP_RE = r"(?<!\d)\d{2,4}(?:[.,]\d+)?\s*(?:Y(?![A-Za-z0-9])|¥|￥|元|CNY)|[¥￥]\s*\d+(?:[.,]\d+)?"
 
-MAX_PHOTOS_PER_COLOR = 10
+MAX_PHOTOS_PER_COLOR = 12
 MAX_COLORS = 5
 
 DEFAULT_PHOTO_ID = os.getenv(
@@ -327,9 +327,104 @@ TYPE_ACC_RE = (r"\b(?:watch(?:es)?|belts?|bags?|backpacks?|wallets?|(?:sun)?glas
 SIZE_RANGE_RE = r"(?<![\d.])(?:3[5-9]|4[0-2])(?:\.5)?\s*[-–—~]\s*4[0-8](?:\.5)?(?!\d)"
 
 
+
+# Keep supplier names intact for variant matching, search and order records.
+CARD_BRAND = re.compile(
+    r"\b(?:supreme|s[.*_-]?p[.*_-]?e|tom ford|nike|adidas|new balance|air jordan|jordan|"
+    r"asics|reebok|puma|salomon|vans|converse|balenciaga|gucci|dior|prada|louis vuitton|"
+    r"maison margiela|rick owens|burberry|moncler|stone island|the north face|stussy|"
+    r"ralph lauren|chrome hearts|off[- ]white|bape|carhartt|celine|fendi|ugg|yeezy|"
+    r"arcteryx|arc'teryx|amiri|lacoste|givenchy|versace|balmain|chanel|loewe|hermes)\b", re.I)
+CARD_TYPES = [
+    ("Обувь", "Boots", "Ботинки", r"boots?|ботинки|сапоги"),
+    ("Обувь", "Loafers", "Лоферы", r"loafers?|лоферы"),
+    ("Обувь", "Sandals", "Сандалии", r"sandals?|сандалии"),
+    ("Обувь", "Slides", "Шлёпанцы", r"slides?|slippers?|шл[её]панцы"),
+    ("Обувь", "Sneakers", "Кроссовки", r"sneakers?|trainers?|кроссовки|кеды"),
+    ("Верхняя одежда", "Long Sleeve", "Лонгслив", r"long[- ]?sleeves?|лонгслив"),
+    ("Верхняя одежда", "Hoodie", "Худи", r"hoodies?|худи"),
+    ("Верхняя одежда", "T-Shirt", "Футболка", r"t[- ]?shirts?|tees?|футболка"),
+    ("Верхняя одежда", "Shirt", "Рубашка", r"shirts?|рубашка"),
+    ("Верхняя одежда", "Sweatshirt", "Свитшот", r"sweatshirts?|свитшот"),
+    ("Верхняя одежда", "Sweater", "Свитер", r"sweaters?|свитер"),
+    ("Верхняя одежда", "Jacket", "Куртка", r"jackets?|куртка"),
+    ("Нижняя одежда", "Jeans", "Джинсы", r"jeans|джинсы"),
+    ("Нижняя одежда", "Shorts", "Шорты", r"shorts|шорты"),
+    ("Нижняя одежда", "Pants", "Брюки", r"pants|sweatpants|trousers|joggers?|брюки|штаны"),
+    ("Нижняя одежда", "Socks", "Носки", r"socks?|носки"),
+    ("Аксессуары", "Bag", "Сумка", r"bags?|сумка"),
+    ("Аксессуары", "Cap", "Кепка", r"caps?|кепка"),
+    ("Аксессуары", "Belt", "Ремень", r"belts?|ремень"),
+    ("Аксессуары", "Watch", "Часы", r"watch(?:es)?|часы"),
+]
+CARD_PATTERN = re.compile(r"\b(?:" + "|".join(f"({p})" for _, _, _, p in CARD_TYPES) + r")\b", re.I)
+CARD_DEFAULT = {"Обувь": ("Footwear", "Обувь"), "Верхняя одежда": ("Tops", "Верхняя одежда"),
+                "Нижняя одежда": ("Bottoms", "Нижняя одежда"), "Аксессуары": ("Accessories", "Аксессуары")}
+
+
+def card_type(raw):
+    match = CARD_PATTERN.search(raw)
+    return CARD_TYPES[match.lastindex - 1][:3] if match else None
+
+
+def card_name(raw, category):
+    match = CARD_BRAND.search(raw)
+    brand = match.group().title() if match else ""
+    if re.fullmatch(r"s[.*_-]?p[.*_-]?e", brand, re.I):
+        brand = "Supreme"
+    kind = card_type(raw)
+    en, ru = kind[1:] if kind and kind[0] == category else CARD_DEFAULT.get(category, ("Item", "Товар"))
+    if not brand:
+        # Keep possible unknown brand names, but never show numeric supplier codes.
+        prefix = CARD_PATTERN.split(raw, maxsplit=1)[0]
+        words = [w for w in prefix.split() if re.fullmatch(r"[a-zA-Z]{2,}", w)
+                 and w.lower() not in {"product", "item", "clothing", "shoes", "album", "yupoo", "new", "batch", "size"}]
+        brand = " ".join(words[:2])
+    return f"{brand} {en} / {brand} {ru}".strip().replace("/  ", "/ ")
+
+
+MEASURE_RE = re.compile(
+    r"(?<!\w)(?:(?:X{0,3}[SML]|\dXL)\s*[:：-]?\s*)?"
+    r"(?:chest|bust|waist|length|shoulders?|sleeve|hips?|inseam|стелька|длина|плечи|грудь|талия|рукав|胸围|衣长|肩宽|袖长|腰围)"
+    r"\s*[:：=-]?\s*\d{1,3}(?:[.,]\d+)?(?:\s*[-–]\s*\d{1,3})?\s*(?:cm|см|厘米|mm|мм)?(?!\d)", re.I)
+
+
+def measurements(raw):
+    return ", ".join(dict.fromkeys(m.group().strip() for m in MEASURE_RE.finditer(raw or "")))[:450]
+
+
+def album_description(category, title, html=""):
+    visible = re.sub(r"<[^>]*>", " ", re.sub(r"<(script|style)\b.*?</\1>", "", html or "", flags=re.I | re.S))
+    return measurements(title + " " + visible) or f"{get_size_type(category)}."
+
+
+def select_photos(urls, html=""):
+    """Keep the cover and prioritize captioned details, then sample the whole album."""
+    urls = list(dict.fromkeys(urls))
+    if len(urls) <= MAX_PHOTOS_PER_COLOR:
+        return urls
+    tags = re.findall(r"<img\b[^>]*>", html, re.I)
+    details = " ".join(tag for tag in tags if re.search(
+        r"tag|label|detail|size chart|measure|бирк|замер|尺码|吊牌|细节|水洗标", tag, re.I))
+    selected = {0, 1, len(urls) - 1}
+    for i, url in enumerate(urls):
+        if len(selected) >= MAX_PHOTOS_PER_COLOR:
+            break
+        if photo_key(url).split("://")[-1] in details:
+            selected.add(i)
+    while len(selected) < MAX_PHOTOS_PER_COLOR:
+        points = sorted(selected)
+        a, b = max(zip(points, points[1:]), key=lambda pair: pair[1] - pair[0])
+        selected.add((a + b) // 2)
+    return [urls[i] for i in sorted(selected)]
+
+
 def explicit_category(title: str):
     """Раздел по явным признакам в названии; None — признаков нет."""
     t = re.split(r"\|\s*(?:album|yolo\d*|supplier|whatsapp)|whatsapp", title or "", flags=re.I)[0].lower().replace("ё", "е")
+    kind = card_type(t)
+    if kind:
+        return kind[0]
     shoes = bool(re.search(SIZE_RANGE_RE, t) or shoe_model(t))
     if re.search(r"\bsocks?\b|носк|袜", t) and not shoes:
         return "Нижняя одежда"
@@ -624,7 +719,7 @@ def normalize_sizes(category: str, sizes: str) -> str:
     return sizes
 
 
-VARIANT_FIELDS = ("price", "price_mdl", "price_usd", "price_eur", "sizes")
+VARIANT_FIELDS = ("price", "price_mdl", "price_usd", "price_eur", "sizes", "description")
 
 
 # такие названия не говорят, что это за вещь: по ним не объединяем
@@ -659,6 +754,10 @@ def group_variants(items):
     out = []
     for members in groups.values():
         head = members[0]
+        display = head.get("_display")
+        desc = head["description"]
+        for member in members:
+            member.pop("_display", None)
         titles = [m.pop("_title", None) for m in members]
         manual = next((x for x in [m.pop("_manual", None) for m in members] if x), None)
         head["ids"] = [m["id"] for m in members]
@@ -686,6 +785,9 @@ def group_variants(items):
             head["search"] = " ".join(dict.fromkeys(" ".join(m["name"] for m in members).split()))
             head.update(name=name, description=f"Model: {name}", color_photos=photos,
                         colors=",".join(photos), color_src=src, variants=info)
+        if display and not manual:
+            head.setdefault("search", head["name"])
+            head.update(name=display, description=desc)
         if manual:
             head.update(name=manual, description=f"Model: {manual}")
         out.append(head)
@@ -701,7 +803,7 @@ def parse_price_sizes_cat(title: str, aid: str = ""):
         except Exception:
             pass
 
-    cat = guess_category(title)
+    cat = explicit_category(title) or guess_category(title)
     sizes = parse_sizes_from_title(title, cat)
     clean_name = public_name(clean_yupoo_title(title))
     latin_name = re.sub(r"[^A-Za-z0-9\s\-_/&+()\[\].,:#]+", " ", clean_name)
@@ -966,7 +1068,7 @@ def detect_color_from_image_bytes(data: bytes) -> str:
 
 async def group_photos_by_color(photos):
     if len(photos) <= MAX_PHOTOS_PER_COLOR:
-        return {"Стандарт": photos[:5]}
+        return {"Стандарт": photos[:MAX_PHOTOS_PER_COLOR]}
 
     max_analyze = min(len(photos), 80)
     step = max(1, len(photos) // max_analyze)
@@ -983,7 +1085,7 @@ async def group_photos_by_color(photos):
         by_color.setdefault(color, []).append(photos[idx])
 
     if not by_color:
-        return {"Стандарт": photos[:5]}
+        return {"Стандарт": photos[:MAX_PHOTOS_PER_COLOR]}
 
     sorted_colors = sorted(by_color.items(), key=lambda kv: -len(kv[1]))
     if len(sorted_colors) > MAX_COLORS:
@@ -997,15 +1099,15 @@ async def group_photos_by_color(photos):
     groups = {}
     for color, arr in sorted_colors:
         if arr:
-            groups[color] = arr[:5]
-    return groups or {"Стандарт": photos[:5]}
+            groups[color] = arr[:MAX_PHOTOS_PER_COLOR]
+    return groups or {"Стандарт": photos[:MAX_PHOTOS_PER_COLOR]}
 
 
 async def upsert_product(con, category, name, description, price_rub, price_cny, photo_url, sizes, colors, source, album_id, photo_id=None, color_photos=None):
     row = await con.fetchrow("SELECT id FROM products WHERE album_id=$1 ORDER BY id LIMIT 1", album_id)
     if row:
         await con.execute(
-            """UPDATE products SET category=$2, name=$3, description=$4, price=$5, price_cny=$6,
+            """UPDATE products SET category=CASE WHEN category_manual THEN category ELSE $2 END, name=$3, description=$4, price=$5, price_cny=$6,
                photo_url=CASE WHEN photos_manual THEN photo_url ELSE $7 END, sizes=$8,
                colors=CASE WHEN photos_manual THEN colors ELSE $9 END, source=$10, active=1,
                color_photos=CASE WHEN photos_manual THEN color_photos ELSE $11 END WHERE id=$1""",
@@ -1590,7 +1692,7 @@ async def finalize_media_group(mg_id: str, user_id: int):
     title = data.get("caption") or "Product from photo"
     price_cny, sizes, cat, clean_name = parse_price_sizes_cat(title, mg_id[:6])
     rub = int(round(price_cny * FX["RUB"]))
-    photos = [f"tg:{fid}" for fid in data["photos"][:5]]
+    photos = [f"tg:{fid}" for fid in data["photos"][:MAX_PHOTOS_PER_COLOR]]
     cp = json.dumps({"Стандарт": photos}, ensure_ascii=False)
     try:
         async with pool.acquire() as con:
@@ -1624,12 +1726,17 @@ async def admin_media_group_photos(message: types.Message, state: FSMContext):
 
 async def sync_album_list_page(url: str, message: types.Message, sub: str, category_hint: str = ""):
     """Открывает страницу категории/коллекции и добавляет каждый альбом отдельным товаром."""
-    html, _, _ = await fetch_text_parallel(url)
-    if not html:
-        await message.reply("⚠️ Не удалось загрузить страницу.")
-        return
+    if "/categories/" in url and not re.search(r"[?&]page=", url):
+        albums, title = await list_all_albums(url.split("#")[0])
+        category_hint = category_hint or explicit_category(title) or guess_category(title)
+    else:
+        html, _, _ = await fetch_text_parallel(url)
+        albums = extract_category_albums(html) if html else []
 
-    albums = extract_category_albums(html)
+
+
+
+
     if not albums:
         await message.reply("⚠️ На странице не найдено альбомов.")
         return
@@ -1655,11 +1762,11 @@ async def sync_album_list_page(url: str, message: types.Message, sub: str, categ
 
 
 async def import_album(alb: dict, sub: str, category_hint: str = "", strict: bool = False) -> str:
-    """Один альбом = товар: первые 5 фото. strict: без фото не создаём, чтобы повторить позже."""
+    """Один альбом = товар: до 12 фото. strict: без фото не создаём, чтобы повторить позже."""
     aid = alb["album_id"]
     alb_title = alb["name"] or ""
     alb_html, _, _ = await fetch_text_parallel(f"https://{sub}.x.yupoo.com/albums/{aid}")
-    photos = extract_all_album_photos(alb_html) if alb_html else []
+    photos = ordered_album_photos(alb_html) if alb_html else []
     if alb_html and not alb_title:
         t2, _ = extract_album_page_info(alb_html, aid, sub)
         alb_title = t2
@@ -1668,14 +1775,14 @@ async def import_album(alb: dict, sub: str, category_hint: str = "", strict: boo
     if not photos:
         return "error"
 
-    # Для каждого товара из Yupoo-коллекции сохраняем только первые 5 фото.
-    # Это ускоряет импорт больших коллекций и уменьшает размер каталога.
-    photos = photos[:5]
+    # Для каждого товара из Yupoo-коллекции сохраняем только до 12 фото.
+
+    photos = select_photos(photos, alb_html or '')
 
     price_cny, sizes, cat, clean_name = parse_price_sizes_cat(alb_title, aid)
     # Название модели иногда не содержит тип товара (например, GATs),
     # поэтому используем категорию самой Yupoo-коллекции как fallback.
-    if cat == "Верхняя одежда" and category_hint in CATEGORIES and category_hint != "Верхняя одежда":
+    if not explicit_category(alb_title) and cat == "Верхняя одежда" and category_hint in CATEGORIES and category_hint != "Верхняя одежда":
         cat = category_hint
         sizes = parse_sizes_from_title(alb_title, cat)
     rub = int(round(price_cny * FX["RUB"]))
@@ -1692,7 +1799,7 @@ async def import_album(alb: dict, sub: str, category_hint: str = "", strict: boo
     try:
         async with pool.acquire() as con:
             pid, ins = await upsert_product(
-                con, cat, clean_name, f"{get_size_type(cat)}.",
+                con, cat, clean_name, album_description(cat, alb_title, alb_html),
                 rub, price_cny, cover, sizes, colors_str, "yupoo",
                 f"yupoo_album:{aid}", color_photos=cp
             )
@@ -1719,6 +1826,12 @@ async def list_all_albums(url: str, quick: bool = False):
         if quick and not re.search(rf"[?&;]page={page + 1}(?!\d)", html):
             break
     return list(found.values()), title
+
+
+async def run_album_batches(items, process):
+    """Bound pending coroutines even for categories with thousands of albums."""
+    for start in range(0, len(items), 16):
+        await asyncio.gather(*(process(item) for item in items[start:start + 16]))
 
 
 store_imports = set()
@@ -1759,10 +1872,10 @@ async def import_store(store_url: str, message: types.Message, sub: str):
             try:
                 quick = "/categories/" in url
                 items, title = await list_all_albums(url, quick)
-                hint = guess_category(title) if quick else ""
+                hint = (explicit_category(title) or guess_category(title)) if quick else ""
                 todo = [a for a in items if a["album_id"] not in seen]
                 seen.update(a["album_id"] for a in todo)
-                await asyncio.gather(*(one(a, hint) for a in todo))
+                await run_album_batches(todo, lambda album: one(album, hint))
             except Exception as e:
                 log.warning(f"import_store {url}: {e}")
             done += 1
@@ -1782,7 +1895,7 @@ async def import_store(store_url: str, message: types.Message, sub: str):
         await category(f"{store_url}/albums")
         if failed:
             await asyncio.sleep(60)
-            await asyncio.gather(*(one(a, h, retry=False) for a, h in failed))
+            await run_album_batches(failed, lambda pair: one(*pair, retry=False))
         await message.reply(f"✅ Импорт окончен. Добавлено: {stats['added']}, ошибок: {stats['error']}.\n"
                             "Чтобы добрать пропущенное, отправьте ту же команду ещё раз.")
     except Exception as e:
@@ -1833,8 +1946,8 @@ async def append_photos(pid: int, color: str, urls: list, limit: int) -> int:
 
 
 async def add_album_photos(url: str, message: types.Message, sub: str):
-    """Только дополняет фото уже существующих товаров (до 5). Новые товары не создаёт."""
-    await message.reply("⏳ Смотрю альбом и добавляю фото к существующим товарам...")
+    """Только дополняет фото уже существующих товаров (до 12). Новые товары не создаёт."""
+    await message.reply("⏳ Проверяю альбом и существующие карточки...")
     url = re.sub(r"([?&])page=\d+&?", r"\1", url.split("#")[0]).rstrip("?&")
     album_ids = set()
     single = re.search(r"/albums/(\d+)", url)
@@ -1853,7 +1966,7 @@ async def add_album_photos(url: str, message: types.Message, sub: str):
         return
 
     async with pool.acquire() as con:
-        rows = await con.fetch("SELECT id, name, album_id, photo_url, color_photos FROM products WHERE album_id LIKE 'yupoo_album:%'")
+        rows = await con.fetch("SELECT id, description, photos_manual, name, album_id, photo_url, color_photos FROM products WHERE album_id LIKE 'yupoo_album:%'")
     by_album = {}
     for r in rows:
         parts = r["album_id"].split(":")
@@ -1871,46 +1984,75 @@ async def add_album_photos(url: str, message: types.Message, sub: str):
             photos = ordered_album_photos(html)
             if not photos:
                 raise ValueError("фото не загрузились")
-            # помечаем футболки среди «Clothing», чтобы объединить их в одну карточку
-            if re.search(TSHIRT_RE, extract_album_page_info(html, aid, sub)[0], re.I):
-                for r, idx in items:
-                    if idx is None and r["name"].startswith("Clothing"):
-                        async with pool.acquire() as con:
-                            await con.execute("UPDATE products SET description='T-Shirt' WHERE id=$1", r["id"])
+            preview = (message.text or "").startswith("/preview")
+            album_title = extract_album_page_info(html, aid, sub)[0]
+            dims = measurements(album_description("", album_title, html))
+
+
+
+
+
             # в альбоме с несколькими товарами у каждого своя часть фото
             count = max((i for _, i in items if i is not None), default=0) + 1
             chunk = len(photos) // count
             for r, idx in items:
-                own = photos if idx is None else photos[idx * chunk:(idx + 1) * chunk]
+                if r["photos_manual"]:
+                    skipped += 1
+                    continue
+                own = photos if idx is None else photos[idx * chunk:None if idx == count - 1 else (idx + 1) * chunk]
                 try:
                     cp = json.loads(r["color_photos"] or "{}")
                 except Exception:
-                    cp = {}
+                    skipped += 1
+                    continue
                 key = next((k for k, v in cp.items() if v), "Стандарт")
                 if not cp.get(key):
                     cp[key] = [r["photo_url"]] if r["photo_url"] else []
                 have = [u for arr in cp.values() for u in arr]
-                seen = {u.split("?")[0].rsplit("/", 1)[0] for u in have}
-                extra = new_photos(own, seen)[:max(0, 5 - len(have))]
-                if not extra:
+                seen = {photo_key(u) for u in have}
+                if len(cp) > 1:
+                    skipped += 1
+                    continue
+                extra = select_photos([u for u in own if photo_key(u) not in seen], html)
+                room = max(0, MAX_PHOTOS_PER_COLOR - len(have))
+                if len(extra) > room and room:
+                    extra = [extra[round(i * (len(extra)-1) / max(1, room-1))] for i in range(room)]
+                extra = extra[:room]
+                desc = r["description"]
+                if idx is None and dims and not measurements(desc):
+                    desc = ((desc or "") + " " + dims).strip()
+                if not extra and desc == r["description"]:
+
                     skipped += 1
                     continue
                 cp[key] += extra
+                if preview:
+                    updated += 1
+                    continue
                 async with pool.acquire() as con:
-                    await con.execute("UPDATE products SET color_photos=$1, photos_manual=TRUE WHERE id=$2",
-                                      json.dumps(cp, ensure_ascii=False), r["id"])
+                    result = await con.execute(
+                        """UPDATE products SET color_photos=$1, description=$2 WHERE id=$3
+                           AND NOT photos_manual AND color_photos IS NOT DISTINCT FROM $4
+                           AND description IS NOT DISTINCT FROM $5""",
+                        json.dumps(cp, ensure_ascii=False), desc, r["id"], r["color_photos"], r["description"])
+                if result == "UPDATE 0":
+                    skipped += 1
+                    continue
+
+
+
                 updated += 1
         except Exception as e:
             log.warning(f"add_album_photos {aid}: {e}")
             errors += 1
 
-    await asyncio.gather(*(handle(a, i) for a, i in by_album.items()))
+    await run_album_batches(list(by_album.items()), lambda pair: handle(*pair))
     if not by_album:
         await message.reply("⚠️ Ни один товар не связан с этим альбомом. Откройте карточку товара в приложении "
                             "и вставьте эту ссылку в блоке «Админ»: фото добавятся именно к нему.")
         return
     await message.reply(
-        f"✅ Готово.\nАльбомов на сайте: <b>{len(album_ids)}</b>\nДобавлены фото товарам: <b>{updated}</b>\n"
+        f"✅ Готово.\nАльбомов на сайте: <b>{len(album_ids)}</b>\n{'Будет обновлено' if (message.text or '').startswith('/preview') else 'Обновлено'}: <b>{updated}</b>\n"
         f"Без изменений: <b>{skipped}</b>\nОшибок: <b>{errors}</b>"
     )
 
@@ -1918,7 +2060,7 @@ async def add_album_photos(url: str, message: types.Message, sub: str):
 async def process_album_url(url: str, sub: str, aid: str, message: types.Message, title: str, tg_img: str):
     """Обрабатывает один альбом. Если внутри несколько товаров — делит на отдельные."""
     html, _, _ = await fetch_text_parallel(url)
-    photos = extract_all_album_photos(html) if html else []
+    photos = ordered_album_photos(html) if html else []
     page_title = title or ""
     if html and not page_title:
         tm = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
@@ -1957,8 +2099,8 @@ async def process_album_url(url: str, sub: str, aid: str, message: types.Message
             sub_photos = photos[idx * chunk:(idx + 1) * chunk] if idx < len(parts) - 1 else photos[idx * chunk:]
             if not sub_photos:
                 continue
-            # Не более 5 первых фотографий на отдельный товар.
-            sub_photos = sub_photos[:5]
+            # Не более 12 фотографий на отдельный товар.
+            sub_photos = select_photos(sub_photos, html or '')
             p_cny, p_sizes, p_cat, p_name = parse_price_sizes_cat(part, f"{aid}_{idx}")
             p_rub = int(round(p_cny * FX["RUB"]))
             groups = await group_photos_by_color(sub_photos) if len(sub_photos) > 1 else {"Стандарт": sub_photos}
@@ -1967,15 +2109,15 @@ async def process_album_url(url: str, sub: str, aid: str, message: types.Message
             colors_str = ",".join(groups.keys()) or "Стандарт"
             async with pool.acquire() as con:
                 await upsert_product(
-                    con, p_cat, p_name, f"{get_size_type(p_cat)}.", p_rub, p_cny,
+                    con, p_cat, p_name, album_description(p_cat, part), p_rub, p_cny,
                     cover, p_sizes, colors_str, "yupoo", f"yupoo_album:{aid}:{idx}", color_photos=cp
                 )
             added += 1
         await message.reply(f"✅ В альбоме найдено несколько товаров. Добавлено: <b>{added}</b>")
         return
 
-    # Обычный один товар из альбома: берём только первые 5 фото.
-    photos = photos[:5]
+    # Обычный один товар из альбома: берём только до 12 фото.
+    photos = select_photos(photos, html or '')
     price_cny, sizes, cat, clean_name = parse_price_sizes_cat(page_title or title, aid)
     rub = int(round(price_cny * FX["RUB"]))
 
@@ -1991,7 +2133,7 @@ async def process_album_url(url: str, sub: str, aid: str, message: types.Message
 
     async with pool.acquire() as con:
         await upsert_product(
-            con, cat, clean_name, f"Выбери цвет. {get_size_type(cat)}.", rub, price_cny,
+            con, cat, clean_name, album_description(cat, raw_title, html), rub, price_cny,
             cover, sizes, colors_str, "yupoo", f"yupoo_album:{aid}", color_photos=cp
         )
     total_photos = sum(len(v) for v in groups.values())
@@ -2762,6 +2904,7 @@ async function openProduct(id) {
 function currentVariant() { return currentProduct.variants?.[selectedColor] || currentProduct; }
 function showVariant() {
   const v = currentVariant();
+  document.getElementById("mDesc").textContent = v.description || currentProduct.description || "";
   document.getElementById("pMdl").textContent = fmtMdl(v.price_mdl);
   document.getElementById("pUsd").textContent = fmtUsd(v.price_usd);
   document.getElementById("pEur").textContent = fmtEur(v.price_eur);
@@ -3179,7 +3322,7 @@ async def rebuild_catalog():
         if catalog_cache["bodies"] is None or loop.time() - catalog_cache["time"] > CATALOG_TTL:
             async with pool.acquire() as con:
                 rows = await con.fetch(
-                    "SELECT id,category,name,description,price,price_cny,sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur FROM products WHERE active=1 ORDER BY (source='yupoo') DESC, id DESC LIMIT $1",
+                    "SELECT id,category_manual,category,name,description,price,price_cny,sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur FROM products WHERE active=1 ORDER BY (source='yupoo') DESC, id DESC LIMIT $1",
                     CATALOG_LIMIT,
                 )
             catalog_cache["bodies"] = await loop.run_in_executor(None, build_catalog, rows)
@@ -3206,6 +3349,10 @@ def build_catalog(rows):
             except Exception:
                 cp = {}
         supplier = r["source"] == "yupoo" and r["album_id"] != "hoodie_main"
+        if supplier and not r["category_manual"]:
+            corrected = explicit_category(r["name"])
+            if corrected and corrected != r["category"]:
+                r = dict(r, category=corrected)
         name = model_name(r["name"]) if supplier else public_name(r["name"])
         name = english_name(name, r["category"], r["id"])
         title = merge_title(r["category"], f"{r['name']} {name}", r["description"] or "")
@@ -3233,6 +3380,11 @@ def build_catalog(rows):
             "color_photos": cp,
             "photo_url": f"/api/img/{r['id']}",
         })
+        if supplier and not r["title"]:
+            display = card_name(r["name"], r["category"])
+            measures = measurements(r["description"]) or measurements(r["name"])
+            data[-1]["_display"] = display
+            data[-1]["description"] = display + (f" · Замеры: {measures}" if measures else "")
     merge_same_names(data)
     data = group_variants(data)
     total = sum(len(x["ids"]) for x in data)
@@ -3503,9 +3655,9 @@ async def handle_admin_add_album(request):
     photos = ordered_album_photos(html)
     if not photos:
         return fail("Сайт не отдал фото, попробуйте позже")
-    added = await append_photos(pid, str(data.get("color") or ""), photos, 10)
+    added = await append_photos(pid, str(data.get("color") or ""), photos, MAX_PHOTOS_PER_COLOR)
     if not added:
-        return fail("Новых фото нет или в этом цвете уже 10")
+        return fail("Новых фото нет или в этом цвете уже 12")
     return web.json_response({"ok": True, "added": added})
 
 
