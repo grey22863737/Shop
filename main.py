@@ -1169,6 +1169,20 @@ async def fix_shoe_categories(con):
     log.info(f"Перемещено товаров: {len(changes)}")
 
 
+async def has_supplier_hint(con):
+    return await con.fetchval("""
+        SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+        WHERE attrelid='products'::regclass AND attname='supplier_hint'
+        AND attnum > 0 AND NOT attisdropped)
+    """)
+
+
+async def ensure_supplier_hint(con):
+    if not await has_supplier_hint(con):
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_hint TEXT", timeout=15)
+    await con.fetch("SELECT supplier_hint FROM products LIMIT 0")
+
+
 async def init_db():
     async with pool.acquire() as con:
         await con.execute("""
@@ -1202,7 +1216,10 @@ async def init_db():
 
         await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS title TEXT;")
         await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS fixed_eur DOUBLE PRECISION;")
-        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_hint TEXT;")
+        try:
+            await ensure_supplier_hint(con)
+        except (asyncpg.PostgresError, asyncio.TimeoutError):
+            log.exception("Supplier hints unavailable, using legacy catalog")
         await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS photos_manual BOOLEAN NOT NULL DEFAULT FALSE;")
         # UGG: фиксированная цена 190 €
         await con.execute("UPDATE products SET fixed_eur=190 WHERE fixed_eur IS NULL AND (name ~* '\\yuggs?\\y' OR name ~* 'угг')")
@@ -2046,6 +2063,12 @@ async def add_album_photos(url: str, message: types.Message, sub: str):
 async def sync_existing(url, message, sub):
     from collections import Counter
     import shutil
+    try:
+        async with pool.acquire() as con:
+            await ensure_supplier_hint(con)
+    except (asyncpg.PostgresError, asyncio.TimeoutError) as exc:
+        log.exception("Supplier hint migration failed")
+        return await message.reply(f"Не удалось подготовить supplier_hint ({type(exc).__name__}). Обход не запущен. Проверьте права на таблицу products и журнал shop.")
     preview = (message.text or "").startswith("/preview")
     ocr = (message.text or "").startswith("/brands")
     if ocr and not shutil.which("tesseract"):
@@ -2566,7 +2589,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   <div class="search-wrap">
     <img class="search-ico" src="/api/custom_emoji?static=1&e=search" alt="" onerror="this.outerHTML='<span class=search-ico>🔍</span>'"><input id="searchInput" class="search-input" type="search" placeholder="Бренд, модель или тип вещи" oninput="onSearch(this.value)">
   </div>
-  <div class="total-count" id="totalCount">Всего товаров: 0</div>
+  <div class="total-count" id="totalCount">Загружаем каталог…</div>
   <div class="cats" id="catsBar"></div>
   <div class="cats" id="filtersBar"></div>
   <select id="brandFilter" class="input" aria-label="Бренд" style="margin:0 14px 12px;width:calc(100% - 28px)" onchange="visibleCount=30;renderGrid()"></select>
@@ -3261,7 +3284,11 @@ async function loadMyOrders(){
   if(!orders.length){box.innerHTML=`<div class="empty">Заказов нет</div>`;return;}
   box.innerHTML=orders.map(o=>`<div class="order-card"><div class="order-head"><b>Заказ #${o.id}</b><span class="status-badge" style="background:${statusColor(o.status)}">${o.status}</span></div><div style="font-size:11px;color:var(--muted);margin-bottom:8px;">${o.created_at}</div>${o.items.map(it=>`<div style="display:flex;justify-content:space-between;font-size:13px;padding:4px 0;border-bottom:1px solid #1e1e25;"><span>${it.name} (${it.size}, ${it.color})</span><span>${priceLine(it)}</span></div>`).join("")}<div style="display:flex;justify-content:space-between;margin-top:8px;"><small>Срок: ${o.eta}</small><b>${fmtMdl(o.total_mdl)} · ${fmtUsd(o.total_usd)} · ${fmtEur(o.total_eur)}</b></div></div>`).join("");
 }
-loadCatalog();
+loadCatalog().catch(err => {
+  console.error(err);
+  document.getElementById("totalCount").textContent = "Не удалось загрузить каталог";
+  document.getElementById("productsGrid").innerHTML = '<button class="btn-primary" onclick="location.reload()">Повторить</button>';
+});
 </script>
 </body>
 </html>
@@ -3503,8 +3530,9 @@ async def rebuild_catalog():
         loop = asyncio.get_running_loop()
         if catalog_cache["bodies"] is None or loop.time() - catalog_cache["time"] > CATALOG_TTL:
             async with pool.acquire() as con:
+                hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
                 rows = await con.fetch(
-                    "SELECT id,category_manual,category,name,description,price,price_cny,sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,supplier_hint FROM products WHERE active=1 ORDER BY (source='yupoo') DESC, id DESC LIMIT $1",
+                    f"SELECT id,category_manual,category,name,description,price,price_cny,sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,{hint} FROM products WHERE active=1 ORDER BY (source='yupoo') DESC, id DESC LIMIT $1",
                     CATALOG_LIMIT,
                 )
             catalog_cache["bodies"] = await loop.run_in_executor(None, build_catalog, rows)
