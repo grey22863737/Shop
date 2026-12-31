@@ -333,7 +333,7 @@ CARD_BRAND = re.compile(
     r"\b(?:supreme|s[.*_-]?p[.*_-]?e|tom ford|nike|adidas|new balance|air jordan|jordan|"
     r"asics|reebok|puma|salomon|vans|converse|balenciaga|gucci|dior|prada|louis vuitton|"
     r"maison margiela|rick owens|burberry|moncler|stone island|the north face|stussy|"
-    r"ralph lauren|chrome hearts|off[- ]white|bape|carhartt|celine|fendi|ugg|yeezy|"
+    r"ralph lauren|chrome hearts|off[- ]?white|суприм|офф?[- ]?(?:в|у)?айт|найк|адидас|стусси|баленсиага|essential[s]?|fear of god|vetements|corteiz|trapstar|represent|palm angels|gallery dept|patagonia|diesel|kenzo|hellstar|sp5der|jacquemus|miu miu|loro piana|canada goose|under armour|saint laurent|vlone|eric emanuel|denim tears|broken planet|cp company|a bathing ape|bape|carhartt|celine|fendi|ugg|yeezy|"
     r"arcteryx|arc'teryx|amiri|lacoste|givenchy|versace|balmain|chanel|loewe|hermes)\b", re.I)
 CARD_TYPES = [
     ("Обувь", "Boots", "Ботинки", r"boots?|ботинки|сапоги"),
@@ -367,20 +367,29 @@ def card_type(raw):
     return CARD_TYPES[match.lastindex - 1][:3] if match else None
 
 
+def brand_of(raw):
+    match = CARD_BRAND.search(raw or "")
+    if not match:
+        return ""
+    word = match.group().lower()
+    if word == "суприм" or re.fullmatch(r"s[.*_-]?p[.*_-]?e", word):
+        return "Supreme"
+    if word.startswith(("off", "оф")):
+        return "Off-White"
+    return {"найк":"Nike", "адидас":"Adidas", "стусси":"Stussy", "баленсиага":"Balenciaga",
+            "ugg":"UGG", "bape":"BAPE", "cp company":"C.P. Company"}.get(word, word.title())
+
+
 def card_name(raw, category):
-    match = CARD_BRAND.search(raw)
-    brand = match.group().title() if match else ""
-    if re.fullmatch(r"s[.*_-]?p[.*_-]?e", brand, re.I):
-        brand = "Supreme"
+    brand = brand_of(raw)
     kind = card_type(raw)
     en, ru = kind[1:] if kind and kind[0] == category else CARD_DEFAULT.get(category, ("Item", "Товар"))
     if not brand:
-        # Keep possible unknown brand names, but never show numeric supplier codes.
         prefix = CARD_PATTERN.split(raw, maxsplit=1)[0]
         words = [w for w in prefix.split() if re.fullmatch(r"[a-zA-Z]{2,}", w)
-                 and w.lower() not in {"product", "item", "clothing", "shoes", "album", "yupoo", "new", "batch", "size"}]
+                 and w.lower() not in {"product","item","clothing","shoes","album","yupoo","new","batch","size","standard"}]
         brand = " ".join(words[:2])
-    return f"{brand} {en} / {brand} {ru}".strip().replace("/  ", "/ ")
+    return f"{brand} {en} / {ru}".strip()
 
 
 MEASURE_RE = re.compile(
@@ -1193,6 +1202,7 @@ async def init_db():
 
         await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS title TEXT;")
         await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS fixed_eur DOUBLE PRECISION;")
+        await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_hint TEXT;")
         await con.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS photos_manual BOOLEAN NOT NULL DEFAULT FALSE;")
         # UGG: фиксированная цена 190 €
         await con.execute("UPDATE products SET fixed_eur=190 WHERE fixed_eur IS NULL AND (name ~* '\\yuggs?\\y' OR name ~* 'угг')")
@@ -1911,12 +1921,16 @@ def ordered_album_photos(html: str):
     urls = [normalize_img(u) for u in found if "photo.yupoo.com/" in u] or extract_all_album_photos(html)
     unique = {}
     for u in urls:
-        unique.setdefault(u.split("?")[0].rsplit("/", 1)[0], u)
+        unique.setdefault(photo_key(u), u)
     return list(unique.values())
 
 
 def photo_key(u: str) -> str:
-    return u.split("?")[0].rsplit("/", 1)[0] if u.startswith("http") else u
+    if not u:
+        return ""
+    if "photo.yupoo.com/" in u:
+        return normalize_img(u).split("?",1)[0].split("photo.yupoo.com/",1)[1].rsplit("/",1)[0]
+    return u.split("?",1)[0]
 
 
 def new_photos(photos, seen):
@@ -1945,116 +1959,258 @@ async def append_photos(pid: int, color: str, urls: list, limit: int) -> int:
         return len(extra)
 
 
+photo_sync_lock = asyncio.Lock()
+ocr_lock = asyncio.Lock()
+
+
+async def read_brand(photos):
+    """Local English OCR only on supplier images. Never send images to an AI service."""
+    async with ocr_lock:
+        for url in photos[:2]:
+            if urlparse(url).hostname != "photo.yupoo.com" or not url.startswith("https://"):
+                continue
+            data = await download_thumb(url)
+            if not data or len(data) > 8000000:
+                continue
+            proc = await asyncio.create_subprocess_exec(
+                "tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11",
+                stdin=-1, stdout=-1, stderr=-1, env=dict(os.environ, OMP_THREAD_LIMIT="1"))
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(data), 15)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                continue
+            if proc.returncode:
+                log.warning("OCR: %s", err[:150])
+                continue
+            brands = {brand_of(m.group()) for m in CARD_BRAND.finditer(out.decode(errors="ignore"))
+                      if len(m.group()) >= 4}
+            if len(brands) == 1:
+                return brands.pop()
+    return ""
+
+
+def photo_groups(row):
+    cp = json.loads(row["color_photos"] or "{}")
+    if not isinstance(cp, dict) or any(not isinstance(v, list) or not all(isinstance(u, str) for u in v) for v in cp.values()):
+        raise ValueError("invalid gallery")
+    return cp
+
+
+def match_album(aid, photos, linked, index):
+    cards = linked.get(aid, [])
+    if not cards:
+        hits = {}
+        for u in photos:
+            for row in index.get(photo_key(u), []):
+                hits.setdefault(row["id"], (row, set()))[1].add(photo_key(u))
+        if not hits:
+            return []
+        if len(hits) != 1:
+            return None
+        row, keys = next(iter(hits.values()))
+        saved = {photo_key(u) for arr in photo_groups(row).values() for u in arr if "photo.yupoo.com/" in u}
+        if row["photo_url"] and "photo.yupoo.com/" in row["photo_url"]:
+            saved.add(photo_key(row["photo_url"]))
+        if len(keys) < 2 or not saved <= keys or str(row["album_id"]).startswith("yupoo_album:"):
+            return None
+        return [(row, photos)]
+    if len(cards) == 1 and cards[0]["album_id"] == "yupoo_album:" + aid:
+        return [(cards[0], photos)]
+    # Require complete split numbering and verify each block against saved photos.
+    parts = {r["album_id"]: r for r in cards}
+    if len(cards) < 2 or len(photos) < len(cards):
+        return None
+    chunk = len(photos) // len(cards)
+    pairs = []
+    for i in range(len(cards)):
+        r = parts.get(f"yupoo_album:{aid}:{i}")
+        if not r:
+            return None
+        own = photos[i*chunk:(i+1)*chunk if i+1 < len(cards) else None]
+        saved = {photo_key(u) for arr in photo_groups(r).values() for u in arr}
+        if r["photo_url"]:
+            saved.add(photo_key(r["photo_url"]))
+        if not saved or not saved <= {photo_key(u) for u in own}:
+            return None
+        pairs.append((r, own))
+    return pairs
+
+
 async def add_album_photos(url: str, message: types.Message, sub: str):
-    """Только дополняет фото уже существующих товаров (до 12). Новые товары не создаёт."""
-    await message.reply("⏳ Проверяю альбом и существующие карточки...")
+    async with photo_sync_lock:
+        await sync_existing(url, message, sub)
+
+
+async def sync_existing(url, message, sub):
+    from collections import Counter
+    import shutil
+    preview = (message.text or "").startswith("/preview")
+    ocr = (message.text or "").startswith("/brands")
+    if ocr and not shutil.which("tesseract"):
+        return await message.reply("Для чтения надписей нужен Tesseract с языком eng.")
+    if ocr:
+        proc = await asyncio.create_subprocess_exec("tesseract","--list-langs",stdout=-1,stderr=-1)
+        out, err = await proc.communicate()
+        if b"eng" not in (out+err).splitlines():
+            return await message.reply("У Tesseract отсутствует язык eng.")
+    await message.reply("⏳ Проверяю страницы и карточки…")
     url = re.sub(r"([?&])page=\d+&?", r"\1", url.split("#")[0]).rstrip("?&")
-    album_ids = set()
     single = re.search(r"/albums/(\d+)", url)
-    if single:
-        album_ids.add(single.group(1))
-    elif re.fullmatch(r"https?://[a-zA-Z0-9\-]+\.x\.yupoo\.com/?", url):
-        url = url.rstrip("/") + "/albums"
-    for page in range(1, 1 if single else 301):
-        html, _, _ = await fetch_text_parallel(f"{url}{'&' if '?' in url else '?'}page={page}")
-        new = {a["album_id"] for a in extract_category_albums(html)} - album_ids
-        if not new:
-            break
-        album_ids |= new
-    if not album_ids:
-        await message.reply("⚠️ Не удалось загрузить альбом.")
-        return
-
-    async with pool.acquire() as con:
-        rows = await con.fetch("SELECT id, description, photos_manual, name, album_id, photo_url, color_photos FROM products WHERE album_id LIKE 'yupoo_album:%'")
-    by_album = {}
-    for r in rows:
-        parts = r["album_id"].split(":")
-        if parts[1] in album_ids:
-            by_album.setdefault(parts[1], []).append(r)
-
-    unique = []
-    ambiguous = 0
-    for aid, cards in by_album.items():
-        if len(cards) == 1 and cards[0]["album_id"] == f"yupoo_album:{aid}":
-            unique.append((aid, cards[0]))
-        else:
-            ambiguous += 1
-
-    updated = skipped = errors = 0
-    limit = asyncio.Semaphore(4)
-
-    async def handle(aid, r):
-        nonlocal updated, skipped, errors
+    ids = {single.group(1)} if single else set()
+    if not urlparse(url).path.strip("/"):
+        url = f"https://{sub}.x.yupoo.com/albums"
+    page_errors = []
+    page = 1
+    while not single:
         try:
-            async with limit:
-                html, _, _ = await fetch_text_parallel(f"https://{sub}.x.yupoo.com/albums/{aid}?uid=1")
+            html, _, _ = await fetch_text_parallel(f"{url}{'&' if '?' in url else '?'}page={page}")
+            if not html or re.search(r"<title[^>]*>[^<]*(captcha|access denied|just a moment|安全验证)", html, re.I):
+                raise ValueError("empty or blocked page")
+            new = {a["album_id"] for a in extract_category_albums(html)} - ids
+        except Exception:
+            page_errors.append(page)
+            if page_errors[-3:] == [page-2, page-1, page]:
+                break
+            page += 1
+            continue
+        if not new:
+            if not re.search(rf"[?&;]page={page+1}(?!\d)", html):
+                break
+            page_errors.append(page)
+        ids.update(new)
+        page += 1
+    if not ids:
+        return await message.reply("⚠️ Не удалось прочитать список альбомов.")
+    async with pool.acquire() as con:
+        rows = await con.fetch("""SELECT id, active, description, name, title, album_id, photo_url,
+            color_photos, supplier_hint FROM products WHERE source='yupoo' OR album_id LIKE 'yupoo_album:%'""")
+    linked, index = {}, {}
+    for r in rows:
+        m = re.fullmatch(r"yupoo_album:(\d+)(?::\d+)?", r["album_id"] or "")
+        if m:
+            linked.setdefault(m[1], []).append(r)
+        try:
+            urls = [u for arr in photo_groups(r).values() for u in arr]
+        except Exception:
+            urls = []
+        for u in set(urls + [r["photo_url"]]):
+            if u and "photo.yupoo.com/" in u:
+                index.setdefault(photo_key(u), []).append(r)
+    del rows
+    stats, details = Counter(), Counter()
+    problems = []
+
+    async def process(aid):
+        try:
+            html, _, _ = await fetch_text_parallel(f"https://{sub}.x.yupoo.com/albums/{aid}?uid=1")
             photos = ordered_album_photos(html)
             if not photos:
-                raise ValueError("фото не загрузились")
-            preview = (message.text or "").startswith("/preview")
-            album_title = extract_album_page_info(html, aid, sub)[0]
-            dims = measurements(album_description("", album_title, html))
-            if r["photos_manual"]:
-                skipped += 1
-                return
+                raise ValueError("нет фото")
+            pairs = match_album(aid, photos, linked, index)
+            if not pairs:
+                return "Нет связи" if pairs == [] else "Неоднозначно"
+            if any(not r["active"] for r, _ in pairs):
+                return "Неактивные"
+            title = unescape(extract_album_page_info(html, aid, sub)[0])
+            changes = []
+            for r, own in pairs:
+                cp = photo_groups(r)
+                if len(cp) > 1:
+                    # Partition only when all color anchors form separate contiguous blocks.
+                    owners = {}
+                    for color, arr in cp.items():
+                        for u in arr:
+                            if owners.setdefault(photo_key(u),color) != color:
+                                return "Неоднозначные цвета"
+                    blocks = {}
+                    for u in own:
+                        anchor = owners.get(photo_key(u))
+                        if anchor is not None and (not blocks or anchor != next(reversed(blocks))):
+                            if anchor in blocks:
+                                return "Неоднозначные цвета"
+                            blocks[anchor] = []
+                        if not blocks:
+                            return "Нет привязки обложки"
+                        blocks[next(reversed(blocks))].append(u)
+                    if set(blocks) != set(cp) or any(photo_key(cp[k][0]) != photo_key(v[0]) for k,v in blocks.items()):
+                        return "Неоднозначные цвета"
+                else:
+                    key = next(iter(cp), "Стандарт")
+                    if not cp.setdefault(key, []) and r["photo_url"]:
+                        cp[key].append(r["photo_url"])
+                    blocks = {key: own}
+                seen = {photo_key(u) for arr in cp.values() for u in arr}
+                extra = []
+                for key, candidates in blocks.items():
+                    fresh = [u for u in candidates if photo_key(u) not in seen]
+                    fresh = fresh[:max(0, MAX_PHOTOS_PER_COLOR-len(cp[key]))]
+                    cp[key].extend(fresh)
+                    extra.extend(fresh)
+                cover = r["photo_url"] or next((u for arr in cp.values() for u in arr if u.startswith("http")), None)
+                old = r["supplier_hint"] or ""
+                raw = r["name"] or ""
+                source = title if len(pairs) == 1 else ""
+                brand = brand_of(raw) or brand_of(source) or brand_of(old)
+                if ocr and not brand and not r["title"]:
+                    brand = await read_brand(own)
+                kind = card_type(raw) or card_type(source) or card_type(old)
+                hint = " ".join(filter(None, [brand, kind[1] if kind else ""]))
+                desc = r["description"]
+                if len(pairs) == 1 and not measurements(desc):
+                    dims = measurements(album_description("", title, html))
+                    if dims:
+                        desc = ((desc or "") + " " + dims).strip()
+                if extra or cover != r["photo_url"] or hint != old or desc != r["description"]:
+                    changes.append((r, json.dumps(cp, ensure_ascii=False), desc, hint, len(extra), bool(brand and brand != brand_of(old)), cover))
+            if not changes:
+                return "Без изменений"
+            if not preview:
+                async with pool.acquire() as con, con.transaction():
+                    for r, cp, desc, hint, _, _, cover in changes:
+                        result = await con.execute("""UPDATE products SET color_photos=$1, description=$2,
+                            supplier_hint=$3, photo_url=$10 WHERE id=$4 AND active=1 AND color_photos IS NOT DISTINCT FROM $5
+                            AND description IS NOT DISTINCT FROM $6 AND album_id IS NOT DISTINCT FROM $7
+                            AND supplier_hint IS NOT DISTINCT FROM $8 AND photo_url IS NOT DISTINCT FROM $9""",
+                            cp, desc, hint, r["id"], r["color_photos"], r["description"], r["album_id"],
+                            r["supplier_hint"], r["photo_url"], cover)
+                        if result != "UPDATE 1":
+                            raise ValueError("карточка изменилась")
+            details["photos"] += sum(c[4] for c in changes)
+            details["cards"] += sum(bool(c[4]) for c in changes)
+            details["brands"] += sum(c[5] for c in changes)
+            return "Будет обновлено" if preview else "Обновлено"
+        except Exception as exc:
+            log.warning("album %s: %s", aid, exc)
+            return "Ошибки"
 
+    async def handle(aid):
+        status = await process(aid)
+        stats[status] += 1
+        done = sum(stats.values())
+        if done % 2000 == 0 and done < len(ids):
             try:
-                cp = json.loads(r["color_photos"] or "{}")
+                await message.reply(f"Проверено {done} из {len(ids)}. Новых фото: {details['photos']}")
             except Exception:
-                skipped += 1
-                return
-            key = next((k for k, v in cp.items() if v), "Стандарт")
-            if not cp.get(key):
-                cp[key] = [r["photo_url"]] if r["photo_url"] else []
-            have = [u for arr in cp.values() for u in arr]
-            seen = {photo_key(u) for u in have}
-            if len(cp) > 1:
-                skipped += 1
-                return
-            extra = select_photos([u for u in photos if photo_key(u) not in seen], html)
-            room = max(0, MAX_PHOTOS_PER_COLOR - len(have))
-            if len(extra) > room and room:
-                extra = [extra[round(i * (len(extra)-1) / max(1, room-1))] for i in range(room)]
-            extra = extra[:room]
-            desc = r["description"]
-            if dims and not measurements(desc):
-                desc = ((desc or "") + " " + dims).strip()
-            if not extra and desc == r["description"]:
-
-                skipped += 1
-                return
-            cp[key] += extra
-            if preview:
-                updated += 1
-                return
-            async with pool.acquire() as con:
-                result = await con.execute(
-                    """UPDATE products SET color_photos=$1, description=$2 WHERE id=$3
-                       AND NOT photos_manual AND color_photos IS NOT DISTINCT FROM $4
-                       AND description IS NOT DISTINCT FROM $5 AND album_id=$6
-                       AND NOT EXISTS (SELECT 1 FROM products sibling WHERE sibling.id <> $3
-                           AND split_part(sibling.album_id, ':', 1) = 'yupoo_album'
-                           AND split_part(sibling.album_id, ':', 2) = $7)""",
-                    json.dumps(cp, ensure_ascii=False), desc, r["id"], r["color_photos"], r["description"], r["album_id"], aid)
-            if result == "UPDATE 0":
-                skipped += 1
-                return
-
-            updated += 1
-        except Exception as e:
-            log.warning(f"add_album_photos {aid}: {e}")
-            errors += 1
-
-    await run_album_batches(unique, lambda pair: handle(*pair))
-    if not by_album:
-        await message.reply("⚠️ Ни один товар не связан с этим альбомом. Откройте карточку товара в приложении "
-                            "и вставьте эту ссылку в блоке «Админ»: фото добавятся именно к нему.")
-        return
-    await message.reply(
-        f"✅ Готово.\nАльбомов на сайте: <b>{len(album_ids)}</b>\n{'Будет обновлено' if (message.text or '').startswith('/preview') else 'Обновлено'}: <b>{updated}</b>\n"
-        f"Пропущено неоднозначных альбомов: <b>{ambiguous}</b>\nБез изменений: <b>{skipped}</b>\nОшибок: <b>{errors}</b>"
-    )
+                log.warning("Не удалось отправить прогресс")
+        if status not in ("Обновлено", "Будет обновлено", "Без изменений"):
+            problems.append(f"{status}\thttps://{sub}.x.yupoo.com/albums/{aid}")
+    try:
+        await run_album_batches(sorted(ids, key=lambda a: a not in linked), handle)
+    finally:
+        if not preview:
+            async with catalog_lock:
+                catalog_cache["bodies"] = None
+    report = ["Предпросмотр" if preview else "Проверка завершена", f"Альбомов на сайте: {len(ids)}"]
+    report.extend(f"{k}: {v}" for k,v in stats.items())
+    report.extend([f"Карточек с новыми фото: {details['cards']}", f"Новых фото: {details['photos']}",
+                   f"Карточек с новым брендом: {details['brands']}"])
+    if page_errors:
+        report.append("⚠️ Список неполный. Ошибки страниц: " + str(page_errors[:30]))
+    await message.reply("\n".join(report))
+    if problems:
+        await message.reply_document(InputFile(io.BytesIO("\n".join(sorted(problems)).encode()), filename="albums.txt"))
 
 
 async def process_album_url(url: str, sub: str, aid: str, message: types.Message, title: str, tg_img: str):
@@ -2171,7 +2327,9 @@ async def process_yupoo_message(message: types.Message):
 
         # Обычная ссылка только добавляет фото. Новые товары: /import <ссылка>
         if not text.startswith("/import"):
-            await add_album_photos(url, message, sub)
+            links = re.findall(r"https?://[a-zA-Z0-9-]+\.x\.yupoo\.com[^\s,]*", text)
+            for link in dict.fromkeys(links or [url]):
+                await add_album_photos(link, message, urlparse(link).hostname.split(".")[0])
             return True
 
         # Yupoo collection is a LIST of albums, not a single album/product.
@@ -2406,11 +2564,12 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
 </aside>
 <div id="catalogView" class="view active">
   <div class="search-wrap">
-    <img class="search-ico" src="/api/custom_emoji?static=1&e=search" alt="" onerror="this.outerHTML='<span class=search-ico>🔍</span>'"><input id="searchInput" class="search-input" type="search" placeholder="Поиск товара..." oninput="onSearch(this.value)">
+    <img class="search-ico" src="/api/custom_emoji?static=1&e=search" alt="" onerror="this.outerHTML='<span class=search-ico>🔍</span>'"><input id="searchInput" class="search-input" type="search" placeholder="Бренд, модель или тип вещи" oninput="onSearch(this.value)">
   </div>
   <div class="total-count" id="totalCount">Всего товаров: 0</div>
   <div class="cats" id="catsBar"></div>
   <div class="cats" id="filtersBar"></div>
+  <select id="brandFilter" class="input" aria-label="Бренд" style="margin:0 14px 12px;width:calc(100% - 28px)" onchange="visibleCount=30;renderGrid()"></select>
   <div class="bulk-toolbar" id="bulkToolbar"><b id="bulkCount">Выбрано: 0</b><button class="btn-ghost" onclick="bulkDelete()">Удалить</button><select id="bulkCategory"><option value="">Переместить в категорию…</option><option>Обувь</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select><button class="btn-primary" onclick="bulkMove()">Переместить</button><button class="btn-ghost" onclick="selectAllFound()">Выбрать все найденные</button><input id="mergeName" class="input" placeholder="Общее название"><button class="btn-ghost" onclick="bulkMerge()">Объединить в карточку</button><button class="btn-ghost" onclick="clearBulkSelection()">Отмена</button></div>
   <div class="grid" id="productsGrid"></div>
   <button class="load-more" id="loadMoreBtn" onclick="loadMore()" style="display:none;">Показать ещё</button>
@@ -2600,6 +2759,10 @@ async function loadCatalog() {
     products = data.items || []; totalProducts = data.total || products.length;
     window.SHOP_IS_ADMIN = !!data.is_admin;
   }
+  const brands = document.getElementById("brandFilter"), prevBrand = brands.value;
+  const names = [...new Set(products.map(p=>p.brand).filter(Boolean))].sort();
+  brands.replaceChildren(new Option("Все бренды",""), ...names.map(n=>new Option(n,n)),new Option("Без бренда в описании","?"));
+  brands.value = names.includes(prevBrand) || prevBrand==="?" ? prevBrand : "";
   cart = cart.map(it => {
     const p = findProduct(it.product_id);
     if (!p) return it;
@@ -2624,8 +2787,17 @@ function renderCats() {
   document.getElementById("catsBar").innerHTML = cats.map(c => `<button class="cat-pill ${c===activeCat?'active':''}" onclick="setCat('${c}')">${c}</button>`).join("");
 }
 function setCat(c) { activeCat = c; visibleCount = 30; renderCats(); renderGrid(); }
+const aliases = new Map(Object.entries({
+  "суприм":"supreme","офайт":"offwhite","оффайт":"offwhite","оффвайт":"offwhite","офвайт":"offwhite",
+  "худак":"hoodie","худи":"hoodie","худики":"hoodie","худик":"hoodie","футболки":"tshirt","футболка":"tshirt","тишерт":"tshirt","tee":"tshirt",
+  "найк":"nike","адидас":"adidas","джордан":"jordan","найки":"nike","гуччи":"gucci","стусси":"stussy","баленсиага":"balenciaga",
+  "монклер":"moncler","диор":"dior","прада":"prada","пума":"puma","асикс":"asics","кроссы":"кроссовки"
+}));
 function normalizeSearch(v) {
-  return (v || "").toLowerCase().replace(/ё/g,"е").replace(/[^\p{L}\p{N}]+/gu," ").trim().replace(/\s+/g," ");
+  return (v || "").toLowerCase().replace(/ё/g,"е").replace(/[^\p{L}\p{N}]+/gu," ").trim()
+    .replace(/off\s+white/g,"offwhite").replace(/офф?\s+[ву]?айт/g,"offwhite")
+    .replace(/t\s+shirt/g,"tshirt").replace(/ти\s+ш[ие]рт/g,"tshirt")
+    .split(/\s+/).map(w=>aliases.get(w)||w).join(" ");
 }
 function editDistance(a,b) {
   if (Math.abs(a.length-b.length)>2) return 99;
@@ -2638,7 +2810,7 @@ function editDistance(a,b) {
   return prev[b.length];
 }
 function fuzzyTokenMatch(token, words) {
-  if (words.some(w => w.includes(token) || token.includes(w))) return true;
+  if (words.some(w => w.includes(token))) return true;
   if (token.length < 4) return false;
   return words.some(w => Math.abs(w.length-token.length)<=2 && editDistance(token,w)<=1);
 }
@@ -2647,10 +2819,13 @@ function onSearch(val) { clearTimeout(searchTimer); searchTimer = setTimeout(() 
 function renderGrid(append = false) {
   const grid = document.getElementById("productsGrid");
   let list = activeCat === "Все" ? products : products.filter(p => p.category === activeCat);
-  if (searchQuery) {
+  const brand = document.getElementById("brandFilter").value;
+  if (brand) list = list.filter(p=>brand==="?" ? !p.brand : p.brand===brand);
+  if (onePhotoOnly) list = list.filter(p => photoCount(p) === 1);
+  if (searchQuery || brand || onePhotoOnly) {
     const tokens = searchQuery.split(/\s+/).filter(Boolean);
     list = list.filter(p => {
-      p._hay ??= normalizeSearch([p.name,p.category,p.colors,p.description,p.search].join(" "));
+      p._hay ??= normalizeSearch([p.brand,p.name,p.category,p.colors,p.description,p.search].join(" "));
       return tokens.every(t => p._hay.includes(t) || (t.length >= 4 && fuzzyTokenMatch(t, p._words ??= p._hay.split(" "))));
     });
     document.getElementById("totalCount").textContent = "Найдено товаров: " + countItems(list) + " из " + totalProducts;
@@ -2658,7 +2833,6 @@ function renderGrid(append = false) {
     document.getElementById("totalCount").textContent = "Всего доступно товаров: " + totalProducts + (activeCat !== "Все" ? " (в разделе: " + countItems(list) + ")" : "");
   }
   renderFilters();
-  if (onePhotoOnly) list = list.filter(p => photoCount(p) === 1);
   if (sortMode === 'new') list = [...list].sort((a, b) => Math.max(...idsOf(b)) - Math.max(...idsOf(a)));
   if (sortMode === 'cheap') list = [...list].sort((a, b) => a.price_mdl - b.price_mdl);
   if (sortMode === 'expensive') list = [...list].sort((a, b) => b.price_mdl - a.price_mdl);
@@ -2671,7 +2845,7 @@ function renderGrid(append = false) {
   const from = append ? grid.children.length : 0;
   const html = list.slice(from, visibleCount).map(p => `
     <div class="card ${selectedProductIds.has(p.id)?'bulk-selected':''}" data-product-id="${p.id}" onclick="cardClick(event,${p.id})" onpointerdown="startCardPress(event,${p.id})" onpointerup="cancelCardPress()" onpointerleave="cancelCardPress()" onpointercancel="cancelCardPress()" onpointermove="moveCardPress(event)" oncontextmenu="event.preventDefault()">
-      <div class="card-img-wrap"><img class="card-img" src="${p.photo_url}?w=360" loading="lazy" decoding="async" alt="" onerror="this.closest('.card').remove()"><div class="bulk-mark">✓</div><div style="position:absolute;right:8px;bottom:8px;background:rgba(0,0,0,.68);color:#fff;font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;">📷 ${photoCount(p)}</div><button class="favorite-heart ${isFav(p)?'active':''}" onclick="event.stopPropagation();toggleFavorite(${p.id})" aria-label="В избранное">${HEART}</button><div class="card-cat">${p.category}</div></div>
+      <div class="card-img-wrap"><img class="card-img" src="${p.photo_url}?w=360" loading="lazy" decoding="async" alt="" onerror="this.closest('.card').remove()"><div class="bulk-mark">✓</div><div style="position:absolute;right:8px;bottom:8px;background:rgba(0,0,0,.68);color:#fff;font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;" data-count-for="${p.id}">📷 ${photoCount(p)}</div><button class="favorite-heart ${isFav(p)?'active':''}" onclick="event.stopPropagation();toggleFavorite(${p.id})" aria-label="В избранное">${HEART}</button><div class="card-cat">${p.category}</div></div>
       <div class="card-body">
         <div class="card-title">${p.name}</div>
         <div class="stock">✓ В наличии</div>
@@ -2756,7 +2930,7 @@ document.addEventListener('touchmove', e => {
 }, {passive: false});
 document.addEventListener('touchend', stopDrag);
 document.addEventListener('touchcancel', stopDrag);
-function photoCount(p) { return p.n || Object.values(p.color_photos || {}).flat().length || 1; }
+function photoCount(p) { return Object.values(p.color_photos || {})[0]?.length || p.n || 1; }
 async function adminPost(path, body) {
   const u = tg.initDataUnsafe?.user || {};
   try {
@@ -2878,15 +3052,23 @@ function renderAdminPhotos() {
 }
 async function openProduct(id) {
   const p = findProduct(id); if (!p) return;
-  if (!p.color_photos) {
-    try { const r = await fetch('/api/product/' + p.id); if (!r.ok) throw 0; p.color_photos = await r.json(); }
+  {
+    try {
+      const r = await fetch('/api/product/' + p.id, {cache:'no-store'});
+      if (!r.ok) throw 0;
+      p.color_photos = await r.json();
+      p.n = Object.values(p.color_photos)[0]?.length || 1;
+      const badge = document.querySelector('[data-count-for="'+p.id+'"]');
+      if (badge) badge.textContent = '📷 ' + p.n;
+    }
     catch (e) { tg.showAlert('Не удалось загрузить фото, попробуйте ещё раз'); return; }
   }
   currentProduct = p; selectedSize = null; selectedColor = null;
   document.getElementById("mName").textContent = p.name;
   document.getElementById("modalFavoriteBtn").textContent = isFav(p) ? "♥ В избранном" : "♡ Добавить в избранное";
   document.getElementById("mDesc").textContent = p.description || "";
-  const colors = (p.colors || "").split(",").map(s => s.trim()).filter(Boolean);
+  const colors = Object.keys(p.color_photos);
+  if (!colors.length) colors.push(...(p.colors || "").split(",").filter(Boolean));
   if (!colors.length) colors.push("Стандарт");
   selectedColor = colors[0];
   document.getElementById("mColors").innerHTML = colors.map((c, i) => `<button class="chip ${i===0?'active':''}" data-val="${c}" onclick="pickColor('${c}')">${p.color_src ? `<img src="/api/img/${p.color_src[c][0]}" loading="lazy" style="width:44px;height:44px;object-fit:cover;border-radius:6px;display:block;margin:0 auto 4px;">` : ""}${c}</button>`).join("");
@@ -3293,7 +3475,7 @@ async def handle_gimg(request):
 
 
 CATALOG_LIMIT = int(os.getenv("CATALOG_LIMIT", "100000"))  # максимум товаров в магазине
-CATALOG_TTL = 300  # секунд живёт кэш
+CATALOG_TTL = 60  # секунд живёт кэш
 catalog_cache = {"time": 0.0, "bodies": None}
 catalog_lock = asyncio.Lock()
 
@@ -3311,8 +3493,8 @@ async def get_catalog_bodies():
     if bodies is None:
         return await rebuild_catalog()
     loop = asyncio.get_running_loop()
-    if loop.time() - catalog_cache["time"] > CATALOG_TTL and not catalog_lock.locked():
-        catalog_cache["task"] = asyncio.create_task(rebuild_catalog())  # отдаём старый, обновляем в фоне
+    if loop.time() - catalog_cache["time"] > CATALOG_TTL:
+        return await rebuild_catalog()
     return bodies
 
 
@@ -3322,7 +3504,7 @@ async def rebuild_catalog():
         if catalog_cache["bodies"] is None or loop.time() - catalog_cache["time"] > CATALOG_TTL:
             async with pool.acquire() as con:
                 rows = await con.fetch(
-                    "SELECT id,category_manual,category,name,description,price,price_cny,sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur FROM products WHERE active=1 ORDER BY (source='yupoo') DESC, id DESC LIMIT $1",
+                    "SELECT id,category_manual,category,name,description,price,price_cny,sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,supplier_hint FROM products WHERE active=1 ORDER BY (source='yupoo') DESC, id DESC LIMIT $1",
                     CATALOG_LIMIT,
                 )
             catalog_cache["bodies"] = await loop.run_in_executor(None, build_catalog, rows)
@@ -3350,7 +3532,7 @@ def build_catalog(rows):
                 cp = {}
         supplier = r["source"] == "yupoo" and r["album_id"] != "hoodie_main"
         if supplier and not r["category_manual"]:
-            corrected = explicit_category(r["name"])
+            corrected = explicit_category(r["name"]) or explicit_category(r["supplier_hint"] or "")
             if corrected and corrected != r["category"]:
                 r = dict(r, category=corrected)
         name = model_name(r["name"]) if supplier else public_name(r["name"])
@@ -3364,7 +3546,9 @@ def build_catalog(rows):
             key = None
         if r["title"]:
             title, key = r["title"], (r["category"], "title", r["title"].lower())
+        raw_brand = brand_of(r["title"]) or brand_of(r["name"]) or brand_of(r["supplier_hint"]) or brand_of(r["description"])
         data.append({
+            "brand": raw_brand,
             "_manual": r["title"],
             "_key": key,
             "_title": title,
@@ -3381,17 +3565,24 @@ def build_catalog(rows):
             "photo_url": f"/api/img/{r['id']}",
         })
         if supplier and not r["title"]:
-            display = card_name(r["name"], r["category"])
+            raw = " ".join([r["name"] or "", r["supplier_hint"] or "", r["description"] or ""])
+            display = card_name(raw, r["category"])
             measures = measurements(r["description"]) or measurements(r["name"])
             data[-1]["_display"] = display
             data[-1]["description"] = display + (f" · Замеры: {measures}" if measures else "")
     merge_same_names(data)
+    for item in data:
+        if item["_key"] and not item["_manual"]:
+            item["_key"] = (item["_key"], item["brand"], item.get("_display"))
     data = group_variants(data)
     total = sum(len(x["ids"]) for x in data)
     photos = {}
     for x in data:
         cp = x.pop("color_photos", None) or {}
-        x["n"] = sum(len(v) for v in cp.values()) or 1
+        cp = {k:v for k,v in cp.items() if v}
+        if cp:
+            x["colors"] = ",".join(cp)
+        x["n"] = len(next(iter(cp.values()), [])) or 1
         photos[x["id"]] = json.dumps(cp)
     bodies = {admin: gzip.compress(json.dumps({"items": data, "total": total, "is_admin": admin}).encode(), 5)
               for admin in (False, True)}
@@ -3402,7 +3593,7 @@ def build_catalog(rows):
 async def handle_product_api(request):
     bodies = await get_catalog_bodies()
     cp = bodies["photos"].get(int(request.match_info["pid"]), "{}")
-    return web.Response(text=cp, content_type="application/json")
+    return web.Response(text=cp, content_type="application/json", headers={"Cache-Control":"no-store"})
 
 
 async def handle_catalog_api(request):
