@@ -1821,6 +1821,8 @@ async def import_album(alb: dict, sub: str, category_hint: str = "", strict: boo
     aid = alb["album_id"]
     alb_title = alb["name"] or ""
     alb_html, _, _ = await fetch_text_parallel(f"https://{sub}.x.yupoo.com/albums/{aid}")
+    if supplier_page_issue(alb_html, album=True) or supplier_page_issue(f"<title>{escape(alb_title)}</title>", album=True):
+        return "error"
     photos = ordered_album_photos(alb_html) if alb_html else []
     if alb_html and not alb_title:
         t2, _ = extract_album_page_info(alb_html, aid, sub)
@@ -2114,11 +2116,77 @@ def match_album(aid, photos, linked, index):
     return pairs
 
 
+class SupplierFrozen(Exception):
+    """An explicit freeze notice, never inferred from an HTTP status."""
+
+
+def supplier_page_issue(html, album=False):
+    headings = re.findall(r"<(?:title|h1)\b[^>]*>(.*?)</(?:title|h1)>", html or "", re.S | re.I)
+    for heading in headings:
+        text = " ".join(unescape(re.sub(r"<[^>]+>", " ", heading)).casefold().split())
+        if re.search(r"\baccount (?:is |has been )?(?:temporarily )?frozen\b|"
+                     r"\b(?:the )?page is temporarily frozen\b|(?:账号|账户|空间)(?:已被|已|被)?(?:暂时)?冻结", text):
+            return "frozen"
+        if album and re.search(r"\b(?:taobao disguised link|taobao catalog guide|"
+                               r"how to (?:order|place an order)|ordering guide)\b|淘宝伪装链接|如何订购", text):
+            return "guide"
+    return ""
+
+
+async def supplier_probe(sub, session, aid=None):
+    """Read the home page and a small sample. Never start imports or update products."""
+    base = f"https://{sub}.x.yupoo.com"
+    _, reason = await sync_page(base + "/", "home", session)
+    if reason:
+        return f"{sub} • главная страница: {reason}. Проверка остановлена."
+    report = [f"{sub} • главная страница открывается"]
+    if aid:
+        samples = [aid]
+    else:
+        listing, reason = await sync_page(base + "/albums/?page=1", "probe", session)
+        if reason:
+            return f"{sub} • список альбомов: {reason}."
+        ids = list(dict.fromkeys(a["album_id"] for a in extract_category_albums(listing)))
+        if not ids:
+            return f"{sub} • список открылся, но ссылки на альбомы не найдены."
+        samples = list(dict.fromkeys([ids[0], ids[len(ids)//2], ids[-1]]))
+    for sample in samples:
+        result, reason = await sync_page(f"{base}/albums/{sample}?uid=1", "sample", session)
+        if result:
+            report.append(f"{sample} • найдено фото: {len(result[1])}")
+        else:
+            report.append(f"{sample} • {reason}")
+            if reason in ("HTTP 429", "HTTP 403", "Проверка доступа"):
+                break
+    return "\n".join(report)
+
+
+async def check_supplier(message, sub, url):
+    match = re.search(r"/albums/(\d+)", urlparse(url).path)
+    async with ClientSession(headers={"User-Agent": "Mozilla/5.0",
+                                     "Referer": f"https://{sub}.x.yupoo.com/"}) as session:
+        try:
+            report = await asyncio.wait_for(supplier_probe(sub, session, match[1] if match else None), 35)
+        except asyncio.TimeoutError:
+            report = f"{sub} • проверка не завершилась за 35 секунд. Доступность не подтверждена."
+        except SupplierFrozen:
+            report = f"{sub} • Yupoo сообщает о временной заморозке. Полный обход пока не запускай."
+    await message.reply(report)
+
+
 async def add_album_photos(url: str, message: types.Message, sub: str):
     async with photo_sync_lock:
         async with ClientSession(headers={"User-Agent": "Mozilla/5.0",
                                          "Referer": f"https://{sub}.x.yupoo.com/"}) as session:
-            await sync_existing(url, message, sub, session)
+            try:
+                _, reason = await sync_page(f"https://{sub}.x.yupoo.com/", "home", session)
+                if reason:
+                    await message.reply(f"{sub} • главная: {reason}. Обход не запущен. Проверь /check https://{sub}.x.yupoo.com")
+                    return
+                await sync_existing(url, message, sub, session)
+            except SupplierFrozen:
+                await message.reply(f"⏸ Yupoo сообщает о заморозке {sub}. Обход остановлен. "
+                                    f"Сохранённые фото остаются в базе. Проверка: /check https://{sub}.x.yupoo.com")
 
 
 async def sync_page(url, listing=False, session=None):
@@ -2128,12 +2196,23 @@ async def sync_page(url, listing=False, session=None):
         async with ClientSession(headers={"User-Agent": "Mozilla/5.0",
                                          "Referer": "https://" + urlparse(url).netloc + "/"}) as client:
             return await sync_page(url, listing, client)
-    for attempt in range(4):
+    quick = listing in ("home", "probe", "sample")
+    if quick and supplier_pause > time.monotonic():
+        return None, "HTTP 429"
+    for attempt in range(1 if quick else 4):
         async with sync_slots:
             await asyncio.sleep(max(0, supplier_pause - time.monotonic()))
             try:
-                async with session.get(url, timeout=25) as response:
+                async with session.get(url, timeout=8 if quick else 25) as response:
                     status = response.status
+                    html = ""
+                    if status in (200, 401, 403, 404, 410):
+                        html = await response.text(errors="ignore")
+                        issue = supplier_page_issue(html, listing in (False, "sample"))
+                        if issue == "frozen":
+                            raise SupplierFrozen()
+                        if status == 200 and issue == "guide":
+                            return None, "Инструкция вместо товара"
                     if status in (401, 403, 404, 410):
                         return None, f"HTTP {status}"
                     reason = f"HTTP {status}"
@@ -2144,14 +2223,17 @@ async def sync_page(url, listing=False, session=None):
                         if delay > 120:
                             return None, reason
                     if status == 200:
-                        html = await response.text(errors="ignore")
                         if re.search(r"<title[^>]*>[^<]*(captcha|access denied|just a moment|安全验证)", html, re.I):
                             return None, "Проверка доступа"
                         if "album is not exist" in html:
                             return None, "Альбом недоступен"
+                        if listing == "home":
+                            if not re.search(r"/(?:albums|categories)\b", html, re.I):
+                                return None, "Нет ссылок на каталог"
+                            return html, ""
                         if listing == "menu" and "/categories/" in html:
                             return html, ""
-                        if listing:
+                        if listing and listing != "sample":
                             if re.search(r"/albums/\d+|album__main|pagination|album__empty|暂无相册", html.replace("\\/", "/"), re.I):
                                 return html, ""
                             reason = "Нет списка"
@@ -2160,8 +2242,12 @@ async def sync_page(url, listing=False, session=None):
                             if photos:
                                 return (html, photos), ""
                             return None, "Нет фото"
+            except SupplierFrozen:
+                raise
             except Exception as exc:
                 reason = type(exc).__name__
+        if quick:
+            return None, reason
         if attempt < 3:
             await asyncio.sleep(3 * 2**attempt)
     return None, reason
@@ -2257,6 +2343,8 @@ async def sync_existing(url, message, sub, session=None):
             new = {a["album_id"] for a in albums} - live
             if from_db:
                 record_page(html, albums)
+        except SupplierFrozen:
+            raise
         except Exception as exc:
             page_reasons[reason or type(exc).__name__] += 1
             page_errors.append(page)
@@ -2550,6 +2638,8 @@ async def sync_existing(url, message, sub, session=None):
                 details["metadata"] += 1
                 return photo_status
             return "Будет обновлено" if preview else "Обновлено"
+        except SupplierFrozen:
+            raise
         except Exception as exc:
             log.warning("album %s: %s", aid, exc)
             return "Ошибка " + type(exc).__name__ + (": " + str(exc) if isinstance(exc, ValueError) and str(exc) == "карточка изменилась" else "")
@@ -2615,6 +2705,9 @@ async def sync_existing(url, message, sub, session=None):
 async def process_album_url(url: str, sub: str, aid: str, message: types.Message, title: str, tg_img: str):
     """Обрабатывает один альбом. Если внутри несколько товаров — делит на отдельные."""
     html, _, _ = await fetch_text_parallel(url)
+    if supplier_page_issue(html, album=True):
+        await message.reply("Альбом заморожен или содержит инструкцию. Товар не добавлен.")
+        return
     photos = ordered_album_photos(html) if html else []
     page_title = title or ""
     if html and not page_title:
@@ -2722,6 +2815,12 @@ async def process_yupoo_message(message: types.Message):
 
         m_sub = re.search(r"https?://([a-zA-Z0-9\-]+)\.x\.yupoo\.com", url)
         sub = m_sub.group(1) if m_sub else "tg"
+        if re.match(r"^/check(?:@\w+)?(?:\s|$)", text.strip(), re.I):
+            if m_sub:
+                await check_supplier(message, sub, url)
+            else:
+                await message.reply("Пример: /check https://yolo66.x.yupoo.com")
+            return True
         title, tg_img = get_webpage_img_and_title(message)
 
         # Обычная ссылка только добавляет фото. Новые товары: /import <ссылка>
