@@ -507,6 +507,8 @@ WEAR_NOTE = re.compile(
 @lru_cache(maxsize=8192)
 def supplier_label(value):
     text = WEAR_NOTE.sub(" ", value or "").replace("🔥", " ").replace("\ufe0f", "")
+    # Supplier L mask: require price, explicit garment type and eight-digit article.
+    text = re.sub(r"^(\s*\d{2,4}\s+)L(?=\s+(?:T-?SHIRTS?|SHIRTS?|HOODIES?|SWEATERS?|SWEATSHIRTS?|JACKETS?|COATS?|PANTS|TROUSERS|JEANS|SHORTS|LONG SLEEVE|POLO)\s+\d{8}\b)", r"\1Louis Vuitton", text)
     text = SUPPLIER_MASK_RE.sub(
         lambda m: SUPPLIER_MASKS.get(re.sub(MASK_GAP, " ", m[0].upper()), m[0]), text)
     # Two remaining letters are useful only as separate supplier tokens. Keep
