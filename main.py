@@ -1461,7 +1461,7 @@ def vision_source(value):
     return ""
 
 
-def vision_urls(row):
+def vision_urls(row, deep=False):
     try:
         groups = photo_groups(row)
     except (ValueError, TypeError):
@@ -1478,6 +1478,8 @@ def vision_urls(row):
             unique.setdefault(photo_key(url), url)
     urls = list(unique.values())
     chosen = [urls[0], urls[-1], urls[len(urls)//2]] if urls else []
+    if deep and len(urls) > 2:
+        chosen.extend([urls[1], urls[-2], *urls[2:-2]])
     if telegram:
         chosen.append(telegram)
     return list(dict.fromkeys(chosen))
@@ -1520,7 +1522,7 @@ async def vision_read(client, url, headers):
     raise VisionPhotoError("слишком много перенаправлений")
 
 
-async def vision_image(url, client):
+async def vision_image(url, client, deep=False):
     url = vision_source(url)
     if not url:
         raise VisionPhotoError("неподдерживаемая ссылка")
@@ -1535,10 +1537,14 @@ async def vision_image(url, client):
     normalized = normalize_img(url)
     small = re.sub(r"/(?:medium|large)\.(jpe?g|png|webp)", r"/small.\1", normalized, flags=re.I)
     # Use bytes already served by the Mini App even if the supplier page is offline.
+    fallback = None
     for key in ((normalized,800), (normalized,360), (small,"small")):
         if key in thumb_cache:
             try:
-                return check_vision_bytes(thumb_cache[key][0])
+                cached = check_vision_bytes(thumb_cache[key][0])
+                if not deep or key[1] == 800:
+                    return cached
+                fallback = fallback or cached
             except VisionPhotoError:
                 continue
     store = urlparse(normalized).path.split("/")[1]
@@ -1549,10 +1555,44 @@ async def vision_image(url, client):
             data = await vision_read(client, candidate, headers)
             return data
         except VisionPhotoError as exc:
-            if str(exc) in ("HTTP 401","HTTP 403","HTTP 429"):
+            if str(exc) == "HTTP 429":
+                raise
+            if fallback:
+                return fallback
+            if str(exc) in ("HTTP 401","HTTP 403"):
                 raise
             first_error = first_error or exc
+        except (asyncio.TimeoutError, OSError):
+            if fallback:
+                return fallback
+            raise
     raise first_error or VisionPhotoError("нет фото")
+
+
+def vision_kind(results):
+    from collections import Counter
+    votes = Counter()
+    for item in results:
+        kind, score, gap = item["kind"]
+        if kind and score >= 0.22 and gap >= 0.001:
+            votes[kind] += 1
+    if votes:
+        name, count = votes.most_common(1)[0]
+        if count * 2 > sum(votes.values()):
+            return card_type(name), votes
+    return None, votes
+
+
+def vision_details(row, results, reason):
+    kind, _ = vision_kind(results)
+    if kind:
+        description = "по фото — " + kind[2].lower()
+        if kind[0] != row["category"]:
+            description += " (другой раздел)"
+    else:
+        description = "тип по фото неясен"
+    ocr = sum(bool(item.get("ocr_ok")) for item in results)
+    return f"№{row['id']} · фото {len(results)}, OCR {ocr} · {description} · {reason}"
 
 
 def vision_suggestion(row, results):
@@ -1563,18 +1603,21 @@ def vision_suggestion(row, results):
     brand_before = brand_of(old) or brand_of(row["supplier_hint"]) or brand_of(row["description"])
     kind_before = card_type(old) or card_type(row["supplier_hint"] or "")
     # Similarities are ranking signals, not calibrated probabilities.
-    written, logos, types_seen = Counter(), Counter(), Counter()
+    written, logos = Counter(), Counter()
+    kind, types_seen = vision_kind(results)
+    evidence = {}
     for item in results:
         words = canonical_label(" ".join(item["text"].split()))
         hits = {brand_of(m[0]) for m in CARD_BRAND.finditer(words)
                 if len(m[0]) >= 4 and m[0].lower() not in ("represent","essential","essentials")}
         written.update(hits - {""})
+        for hit in hits - {""}:
+            evidence.setdefault(("text",hit), item.get("position"))
         name, score, gap = item["brand"]
         if name and score >= 0.235 and gap >= 0.005:
-            logos[brand_of(name) or name] += 1
-        kind, score, gap = item["kind"]
-        if kind and score >= 0.22 and gap >= 0.001:
-            types_seen[kind] += 1
+            logo = brand_of(name) or name
+            logos[logo] += 1
+            evidence.setdefault(("logo",logo), item.get("position"))
     if len(written) > 1:
         return "", "На фото разные марки", False
     brand = next(iter(written), "")
@@ -1593,11 +1636,8 @@ def vision_suggestion(row, results):
             notes.append("бренд из карточки")
     if not brand:
         return "", "Бренд не определён", False
-    kind = None
-    if types_seen:
-        winner, votes = types_seen.most_common(1)[0]
-        if votes * 2 > sum(types_seen.values()) and (votes >= 2 or not kind_before):
-            kind = card_type(winner)
+    if kind_before and kind and types_seen[kind[1]] < 2:
+        kind = None
     if kind and kind[0] != row["category"]:
         return "", "Тип вещи не совпадает с разделом", False
     if kind:
@@ -1614,6 +1654,9 @@ def vision_suggestion(row, results):
         return "", "Бренд расходится с моделью обуви", False
     prefix = model if model and brand.casefold() in model.casefold() else brand
     label = f"{prefix} {kind[1]} / {kind[2]}"
+    position = evidence.get(("text" if written else "logo", brand))
+    if position:
+        notes.append(f"кадр №{position}")
     strong = (written[brand] >= 2 and not brand_before and kind == kind_before
               and types_seen[kind[1]] >= 1 and len(types_seen) == 1 and not (set(logos) - {brand}))
     return label, ", ".join(notes), strong
@@ -1632,7 +1675,10 @@ async def vision_review(message):
     kb = InlineKeyboardMarkup()
     for action, text in (("yes","Применить"),("no","Пропустить")):
         kb.insert(InlineKeyboardButton(text, callback_data=f"vpic:{action}:{pid}:{row['signature']}"))
-    urls = vision_urls(row)
+    frame = re.search(r"кадр №([1-8])$", row["reason"])
+    urls = vision_urls(row, deep=bool(frame))
+    if frame and int(frame[1]) <= len(urls):
+        urls.insert(0, urls.pop(int(frame[1])-1))
     async with ClientSession() as client:
         for url in urls:
             try:
@@ -1684,7 +1730,7 @@ async def vision_callback(call: types.CallbackQuery):
     await vision_review(call.message)
 
 
-async def vision_batch(message, limit, target, retry=False):
+async def vision_batch(message, limit, target, retry=False, deep=False):
     from collections import Counter
     folder = os.path.dirname(os.path.abspath(__file__))
     worker = os.path.join(folder, "shop_vision.py")
@@ -1694,15 +1740,27 @@ async def vision_batch(message, limit, target, retry=False):
     proc = None
     stats = Counter()
     failures = []
+    details = []
+    ocr_count = 0
     scanned = 0
     try:
-        proc = await asyncio.create_subprocess_exec(python, "-u", worker, stdin=-1, stdout=-1)
+        args = ["--deep"] if deep else []
+        proc = await asyncio.create_subprocess_exec(python, "-u", worker, *args, stdin=-1, stdout=-1)
         last = 9223372036854775807
-        await message.answer("Смотрю сохранённые фото. Каталог не меняю. Остановка — /vision stop")
+        intro = "До 6 фото на товар, проверяю надписи крупнее." if deep else "Смотрю сохранённые фото."
+        await message.answer(intro + " Каталог не меняю. Остановка — /vision stop")
         async with ClientSession() as client:
             while scanned < limit and not vision_cancel.is_set():
+                if deep and scanned:
+                    break  # Do not re-select unresolved rows updated during this pass.
                 async with pool.acquire() as con:
-                    rows = await con.fetch(VISION_ROW + """ LEFT JOIN shop_photo_review v ON p.id=v.pid
+                    if deep:
+                        rows = await con.fetch(VISION_ROW + """ JOIN shop_photo_review v ON p.id=v.pid
+                            WHERE p.active=1 AND coalesce(p.title,'')='' AND v.status='unknown'
+                            AND v.reason='Бренд не определён'
+                            ORDER BY v.changed_at DESC, p.id DESC LIMIT 5""")
+                    else:
+                        rows = await con.fetch(VISION_ROW + """ LEFT JOIN shop_photo_review v ON p.id=v.pid
                         WHERE p.active=1 AND coalesce(p.title,'')='' AND p.id<$1
                         AND (($4::boolean AND v.status IN ('offline','failed'))
                             OR (NOT $4 AND (($2::bigint IS NULL AND (v.pid IS NULL OR v.status='stale'
@@ -1717,14 +1775,14 @@ async def vision_batch(message, limit, target, retry=False):
                     results = []
                     seen_images = set()
                     reasons = []
-                    urls = vision_urls(row)
+                    urls = vision_urls(row, deep)
                     if not urls:
                         reasons.append("нет ссылки или ID фото")
-                    for url in urls:
-                        if vision_cancel.is_set() or len(results) >= 2:
+                    for position, url in enumerate(urls[:8], start=1):
+                        if vision_cancel.is_set() or len(results) >= (6 if deep else 2):
                             break
                         try:
-                            data = await asyncio.wait_for(vision_image(url,client), 16)
+                            data = await asyncio.wait_for(vision_image(url,client,deep=deep), 16)
                         except VisionPhotoError as exc:
                             reasons.append(str(exc))
                             if str(exc) == "HTTP 429":
@@ -1752,11 +1810,20 @@ async def vision_batch(message, limit, target, retry=False):
                         if "error" in item:
                             reasons.append("обработка: " + str(item["error"])[:45])
                         else:
+                            if deep:
+                                item["position"] = position
                             results.append(item)
                     if vision_cancel.is_set():
                         break
                     label, reason, strong = vision_suggestion(row,results)
+                    ocr_count += sum(bool(item.get("ocr_ok")) for item in results)
+                    if results and limit <= 5:
+                        details.append(vision_details(row, results, label or reason))
+                    if deep:
+                        strong = False  # Expanded searches always require individual review.
                     status = "pending" if label else "unknown"
+                    if deep and not label and any(r.get("ocr_ok") for r in results) and not reasons:
+                        status = "unresolved"
                     if not results:
                         status = "failed" if seen_images else "offline"
                         reason = ", ".join(dict.fromkeys(reasons)) or "нет данных"
@@ -1781,10 +1848,17 @@ async def vision_batch(message, limit, target, retry=False):
                    f"Не загружено: {stats['offline']}. Ошибок обработки: {stats['failed']}."]
         summary += [f"{k}: {v}" for k,v in stats.items() if k not in ("pending","offline","strong","failed")]
         summary += failures[:5]
+        summary += details
+        if details and not ocr_count:
+            summary.append("Чтение надписей не сработало. Проверь Tesseract и язык eng на сервере.")
+        if stats["Бренд не определён"] and not deep:
+            summary.append("/vision deep — последние 5 без бренда, до 6 фото каждого.")
         if stats["strong"]:
             summary.append(f"Два подтверждения по надписям: {stats['strong']}.")
         if not scanned and retry:
             summary.append("Нет доступных для повтора карточек.")
+        if not scanned and deep:
+            summary.append("Нет проверенных карточек с неопределённым брендом.")
         if stats["pending"]:
             summary.append("/review — посмотреть предложения.")
         await message.answer("\n".join(summary))
@@ -1836,7 +1910,8 @@ async def vision_command(message: types.Message):
         return await message.answer("Проверка уже запущена. /vision stop — остановить.")
     target = None
     retry = arg == "retry"
-    if retry:
+    deep = arg == "deep"
+    if retry or deep:
         limit = 5
     elif re.fullmatch(r"id [0-9]{1,18}",arg):
         target, limit = int(arg[3:]), 1
@@ -1845,9 +1920,9 @@ async def vision_command(message: types.Message):
     elif not arg or re.fullmatch(r"[0-9]{1,4}",arg):
         limit = min(1000,max(1,int(arg or "5")))
     else:
-        return await message.answer("/vision 5 — пять товаров, /vision all — весь каталог, /vision id 123 — конкретный товар.")
+        return await message.answer("/vision 5 — пять товаров, /vision deep — до пяти без бренда, /vision retry — ошибки загрузки и обработки, /vision id 123 — конкретный товар, /vision all — весь каталог.")
     vision_cancel.clear()
-    vision_job = asyncio.create_task(vision_batch(message,limit,target,retry))
+    vision_job = asyncio.create_task(vision_batch(message,limit,target,retry,deep))
 
 
 @dp.message_handler(commands=["start"], state="*")
