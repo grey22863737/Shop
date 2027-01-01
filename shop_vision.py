@@ -107,18 +107,28 @@ def embedding(model, img):
     return unit(model.run(["image_embeds"], {"pixel_values": a})[0][0])
 
 
-def visible_text(img):
+def visible_text(img, mode="11"):
     if not shutil.which("tesseract"):
-        return ""
-    img.thumbnail((1100,1100))
+        return "", False
+    if mode == "6":
+        # Look for small lettering on the garment or tag, away from photo borders.
+        w, h = img.size
+        img = img.crop((w//8,h//8,w-w//8,h-h//8))
+        scale = min(3.0, 1400 / max(img.size))
+        img = img.resize(tuple(max(1, round(d*scale)) for d in img.size), Image.Resampling.LANCZOS)
+    else:
+        img.thumbnail((1100,1100))
     data = io.BytesIO()
     ImageOps.autocontrast(img.convert("L")).save(data, format="PNG")
     try:
-        result = subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm","11"],
-                                input=data.getvalue(), capture_output=True, timeout=10)
-        return result.stdout.decode(errors="ignore")[:1200]
+        result = subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm",mode],
+                                input=data.getvalue(), capture_output=True, timeout=10,
+                                env=dict(os.environ, OMP_THREAD_LIMIT="1"), check=True)
+        return result.stdout.decode(errors="ignore")[:1200], True
     except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return "", False
+    except subprocess.CalledProcessError:
+        return "", False
 
 
 def rank(labels, scores):
@@ -126,15 +136,19 @@ def rank(labels, scores):
     return [labels[best], round(float(scores[best]), 4), round(float(scores[best] - scores[second]), 4)]
 
 
-def predict(model, vectors, data):
+def predict(model, vectors, data, deep=False):
     with Image.open(io.BytesIO(data)) as source:
         if source.width * source.height > 16000000:
             raise ValueError("image too large")
         source.draft("RGB", (1024,1024))
         img = ImageOps.exif_transpose(source).convert("RGB")
     v = embedding(model, img)
+    extra, extra_ok = visible_text(img, "6") if deep else ("", False)
+    text, ok = visible_text(img)
+    # One vote per original photo, even when both passes found the same label.
     return dict(kind=rank(list(TYPES), vectors["types"] @ v),
-                brand=rank(BRANDS, vectors["brands"] @ v), text=visible_text(img))
+                brand=rank(BRANDS, vectors["brands"] @ v), text=text + "\n" + extra,
+                ocr_ok=ok or extra_ok)
 
 
 def run():
@@ -145,7 +159,7 @@ def run():
     model = session("vision")
     for line in sys.stdin:
         try:
-            answer = predict(model, vectors, base64.b64decode(line, validate=False))
+            answer = predict(model, vectors, base64.b64decode(line, validate=False), "--deep" in sys.argv)
         except Exception as exc:
             answer = {"error": type(exc).__name__}
         print(json.dumps(answer), flush=True)
