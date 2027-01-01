@@ -441,9 +441,36 @@ def expand_supplier_code(value):
     return " ".join((before.rstrip("._- "), brand, after.lstrip("._- "))).strip()
 
 
+# The supplier hides letters with emoji. Older imports turn each run of
+# hidden letters into a space. Keep these patterns out of OCR evidence.
+SUPPLIER_MASKS = {
+    "ST S Y": "Stussy", "S P E E": "Supreme",
+    "CH OM HE RTS": "Chrome Hearts", "C RH RTT": "Carhartt",
+    "C RT Z": "Corteiz", "RA PH AU EN": "Ralph Lauren",
+    "P M A G S": "Palm Angels", "D N MT RS": "Denim Tears",
+    "M IS N M R IE A": "Maison Margiela", "L C ST": "Lacoste",
+    "G C I": "Gucci", "O W TE": "Off-White",
+}
+MASK_GAP = r"[\s.*_/-]+"
+SUPPLIER_MASK_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:" + "|".join(MASK_GAP.join(code.split()) for code in SUPPLIER_MASKS)
+    + r")(?![A-Za-z0-9])", re.I)
+WEAR_NOTE = re.compile(
+    r"\s*[（(]\s*i\s*['’]?m\s*\d{2,3}\s*cm\s*[,/]?\s*\d{2,3}\s*kg\s*"
+    r"[,/]?\s*i\s*wear\s*(?:size\s*)?[a-z0-9]{1,6}\s+in\s+the\s+photo\s*[.。]?\s*[)）]", re.I)
+
+
+@lru_cache(maxsize=8192)
+def supplier_label(value):
+    text = WEAR_NOTE.sub(" ", value or "").replace("🔥", " ").replace("\ufe0f", "")
+    text = SUPPLIER_MASK_RE.sub(
+        lambda m: SUPPLIER_MASKS.get(re.sub(MASK_GAP, " ", m[0].upper()), m[0]), text)
+    return canonical_label(text.strip())
+
+
 def supplier_labels(row):
-    name = canonical_label(row["name"])
-    hint = canonical_label(row["supplier_hint"])
+    name = supplier_label(row["name"])
+    hint = supplier_label(row["supplier_hint"])
     desc = row["description"] or ""
     if (row["source"] != "yupoo" or row["title"] or row["album_id"] == "hoodie_main"
             or brand_of(name) or brand_of(hint) or brand_of(desc)):
@@ -902,7 +929,7 @@ def group_variants(items):
 
 
 def parse_price_sizes_cat(title: str, aid: str = ""):
-    title = canonical_label(title)
+    title = supplier_label(title)
     price_cny = YUPOO_FIXED_CNY
     m_p = re.search(PRICE_RE, title or "", re.I)
     if m_p:
@@ -1977,6 +2004,12 @@ async def inspect_names(message: types.Message):
         if row["title"]:
             result += " (задано вручную)"
         lines.append(f"№{row['id']}  {escape(name)} → {escape(result)}")
+    if len(rows) > 1:
+        lines.append(f"Карточек в этой выборке: {len(items)}.")
+        for item in items:
+            if len(item["ids"]) > 1:
+                ids = ", ".join(str(pid) for pid in item["ids"])
+                lines.append(f"Вместе: {ids}.")
     if not rows:
         lines.append("Нет активных товаров с такими номерами.")
     await message.answer("\n\n".join(lines), disable_web_page_preview=True)
@@ -3201,9 +3234,10 @@ async def sync_existing(url, message, sub, session=None):
                 old = r["supplier_hint"] or ""
                 raw = r["name"] or ""
                 source = title if len(pairs) == 1 else ""
-                brand = brand_of(raw) or brand_of(source) or brand_of(old)
+                labels = [supplier_label(v) for v in (raw,source,old)]
+                brand = next((brand_of(v) for v in labels if brand_of(v)), "")
                 if not brand:
-                    codes = {brand_of(expand_supplier_code(canonical_label(v))) for v in (raw,source,old)}
+                    codes = {brand_of(expand_supplier_code(v)) for v in labels}
                     codes.discard("")
                     if len(codes) == 1:
                         brand = codes.pop()
