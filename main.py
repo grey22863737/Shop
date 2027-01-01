@@ -1450,45 +1450,109 @@ def vision_signature(row):
     return hashlib.sha256(json.dumps([row[k] for k in fields]).encode()).hexdigest()[:20]
 
 
+def vision_source(value):
+    """Accept stored Telegram files and public Yupoo images, not arbitrary URLs."""
+    url = str(value or "").strip().replace("\\/", "/").replace("&amp;", "&")
+    if url.startswith("tg:") and len(url) > 3 and url[3:] != DEFAULT_PHOTO_ID:
+        return url
+    url = re.sub(r"^(?:https?:)?//", "", url, flags=re.I)
+    if re.fullmatch(r"photo\.yupoo\.com/[a-zA-Z0-9_.-]+/[^\s<>]+", url, re.I):
+        return "https://photo.yupoo.com/" + url.split("/", 1)[1]
+    return ""
+
+
 def vision_urls(row):
     try:
         groups = photo_groups(row)
     except (ValueError, TypeError):
         groups = {}
-    cover = row["photo_url"]
-    if not cover and row["photo_id"] and row["photo_id"] != DEFAULT_PHOTO_ID:
-        cover = "tg:" + row["photo_id"]
-    # Keep to the cover variant. Do not infer a label from a different color block.
-    arr = next((v for v in groups.values() if v and cover in v),
-               next((v for v in groups.values() if v), []))
+    cover = vision_source(row["photo_url"])
+    telegram = vision_source("tg:" + (row["photo_id"] or ""))
+    blocks = [[u for raw in arr if (u := vision_source(raw))] for arr in groups.values()]
+    blocks = [arr for arr in blocks if arr]
+    arr = next((arr for arr in blocks if cover and any(photo_key(u) == photo_key(cover) for u in arr)),
+               blocks[0] if len(blocks) == 1 or (blocks and not cover) else [])
     unique = {}
     for url in [cover, *arr]:
-        if url and (url.startswith("tg:") or url.startswith("https://photo.yupoo.com/")):
+        if url:
             unique.setdefault(photo_key(url), url)
     urls = list(unique.values())
-    return list(dict.fromkeys([urls[0], urls[-1], urls[len(urls)//2]])) if urls else []
+    chosen = [urls[0], urls[-1], urls[len(urls)//2]] if urls else []
+    if telegram:
+        chosen.append(telegram)
+    return list(dict.fromkeys(chosen))
+
+
+class VisionPhotoError(Exception):
+    """Short safe reason for Telegram. Never include request URLs or file tokens."""
+
+
+def check_vision_bytes(data):
+    if not data:
+        raise VisionPhotoError("пустой файл")
+    if len(data) > 6000000:
+        raise VisionPhotoError("файл больше 6 МБ")
+    if data[:256].lstrip().lower().startswith((b"<", b"{", b"[")):
+        raise VisionPhotoError("вместо фото получена страница")
+    return data
+
+
+async def vision_read(client, url, headers):
+    from urllib.parse import urljoin
+    for _ in range(3):
+        async with client.get(url, headers=headers, timeout=8, allow_redirects=False) as response:
+            if response.status in (301,302,303,307,308):
+                redirected = urljoin(url, response.headers.get("Location", ""))
+                if headers and redirected != url and redirected.startswith("https://photo.yupoo.com/") and vision_source(redirected):
+                    url = redirected
+                    continue
+                raise VisionPhotoError("перенаправление")
+            if response.status != 200:
+                raise VisionPhotoError(f"HTTP {response.status}")
+            if (response.content_length or 0) > 6000000:
+                raise VisionPhotoError("файл больше 6 МБ")
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                data.extend(chunk)
+                if len(data) > 6000000:
+                    raise VisionPhotoError("файл больше 6 МБ")
+            return check_vision_bytes(bytes(data))
+    raise VisionPhotoError("слишком много перенаправлений")
 
 
 async def vision_image(url, client):
+    url = vision_source(url)
+    if not url:
+        raise VisionPhotoError("неподдерживаемая ссылка")
     if url.startswith("tg:"):
         fid = url[3:]
         if fid in img_cache:
-            return img_cache[fid][0]
-        info = await bot.get_file(fid)
+            return check_vision_bytes(img_cache[fid][0])
+        info = await asyncio.wait_for(bot.get_file(fid), 10)
         if info.file_size and info.file_size > 6000000:
-            return None
-        url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{info.file_path}"
-    elif not url.startswith("https://photo.yupoo.com/"):
-        return None
-    async with client.get(url, timeout=10, allow_redirects=False) as response:
-        if response.status != 200 or (response.content_length or 0) > 6000000:
-            return None
-        data = bytearray()
-        async for chunk in response.content.iter_chunked(65536):
-            data.extend(chunk)
-            if len(data) > 6000000:
-                return None
-        return bytes(data)
+            raise VisionPhotoError("файл Telegram больше 6 МБ")
+        return await vision_read(client, f"https://api.telegram.org/file/bot{BOT_TOKEN}/{info.file_path}", {})
+    normalized = normalize_img(url)
+    small = re.sub(r"/(?:medium|large)\.(jpe?g|png|webp)", r"/small.\1", normalized, flags=re.I)
+    # Use bytes already served by the Mini App even if the supplier page is offline.
+    for key in ((normalized,800), (normalized,360), (small,"small")):
+        if key in thumb_cache:
+            try:
+                return check_vision_bytes(thumb_cache[key][0])
+            except VisionPhotoError:
+                continue
+    store = urlparse(normalized).path.split("/")[1]
+    headers = {"Referer": f"https://{store}.x.yupoo.com/", "User-Agent": "Mozilla/5.0"}
+    first_error = None
+    for candidate in dict.fromkeys((normalized, url, small)):
+        try:
+            data = await vision_read(client, candidate, headers)
+            return data
+        except VisionPhotoError as exc:
+            if str(exc) in ("HTTP 401","HTTP 403","HTTP 429"):
+                raise
+            first_error = first_error or exc
+    raise first_error or VisionPhotoError("нет фото")
 
 
 def vision_suggestion(row, results):
@@ -1569,15 +1633,15 @@ async def vision_review(message):
     for action, text in (("yes","Применить"),("no","Пропустить")):
         kb.insert(InlineKeyboardButton(text, callback_data=f"vpic:{action}:{pid}:{row['signature']}"))
     urls = vision_urls(row)
-    if urls:
-        try:
-            async with ClientSession() as client:
-                img = await vision_image(urls[0], client)
-            if img:
-                return await bot.send_photo(message.chat.id, InputFile(io.BytesIO(img), filename="photo.jpg"),
-                                            caption=caption, reply_markup=kb, protect_content=True)
-        except Exception:
-            pass
+    async with ClientSession() as client:
+        for url in urls:
+            try:
+                img = await vision_image(url, client)
+                if img:
+                    return await bot.send_photo(message.chat.id, InputFile(io.BytesIO(img), filename="photo.jpg"),
+                                                caption=caption, reply_markup=kb, protect_content=True)
+            except Exception:
+                continue
     await message.answer(caption + "\nНе удалось показать фото. Сверь товар перед применением.", reply_markup=kb)
 
 
@@ -1620,7 +1684,7 @@ async def vision_callback(call: types.CallbackQuery):
     await vision_review(call.message)
 
 
-async def vision_batch(message, limit, target):
+async def vision_batch(message, limit, target, retry=False):
     from collections import Counter
     folder = os.path.dirname(os.path.abspath(__file__))
     worker = os.path.join(folder, "shop_vision.py")
@@ -1629,6 +1693,7 @@ async def vision_batch(message, limit, target):
         return await message.answer("Сначала установи модель на сервере.")
     proc = None
     stats = Counter()
+    failures = []
     scanned = 0
     try:
         proc = await asyncio.create_subprocess_exec(python, "-u", worker, stdin=-1, stdout=-1)
@@ -1639,9 +1704,10 @@ async def vision_batch(message, limit, target):
                 async with pool.acquire() as con:
                     rows = await con.fetch(VISION_ROW + """ LEFT JOIN shop_photo_review v ON p.id=v.pid
                         WHERE p.active=1 AND coalesce(p.title,'')='' AND p.id<$1
-                        AND (($2::bigint IS NULL AND (v.pid IS NULL OR v.status='stale'
-                             OR (v.status='offline' AND v.changed_at < now()-interval '12 hours')))
-                            OR p.id=$2) ORDER BY p.id DESC LIMIT $3""", last,target,min(50,limit-scanned))
+                        AND (($4::boolean AND v.status IN ('offline','failed'))
+                            OR (NOT $4 AND (($2::bigint IS NULL AND (v.pid IS NULL OR v.status='stale'
+                             OR (v.status IN ('offline','failed') AND v.changed_at < now()-interval '12 hours')))
+                            OR p.id=$2))) ORDER BY p.id DESC LIMIT $3""", last,target,min(50,limit-scanned),retry)
                 if not rows:
                     break
                 for row in rows:
@@ -1650,14 +1716,28 @@ async def vision_batch(message, limit, target):
                     last = row["id"]
                     results = []
                     seen_images = set()
-                    for url in vision_urls(row):
+                    reasons = []
+                    urls = vision_urls(row)
+                    if not urls:
+                        reasons.append("нет ссылки или ID фото")
+                    for url in urls:
                         if vision_cancel.is_set() or len(results) >= 2:
                             break
                         try:
-                            data = await vision_image(url,client)
-                        except Exception:
+                            data = await asyncio.wait_for(vision_image(url,client), 16)
+                        except VisionPhotoError as exc:
+                            reasons.append(str(exc))
+                            if str(exc) == "HTTP 429":
+                                break
+                            continue
+                        except asyncio.TimeoutError:
+                            reasons.append("тайм-аут")
+                            continue
+                        except Exception as exc:
+                            reasons.append(type(exc).__name__)
                             continue
                         if not data:
+                            reasons.append("пустой файл")
                             continue
                         digest = hashlib.sha256(data).digest()
                         if digest in seen_images:
@@ -1669,12 +1749,18 @@ async def vision_batch(message, limit, target):
                         if not raw:
                             raise RuntimeError("worker stopped")
                         item = json.loads(raw)
-                        if "error" not in item:
+                        if "error" in item:
+                            reasons.append("обработка: " + str(item["error"])[:45])
+                        else:
                             results.append(item)
                     if vision_cancel.is_set():
                         break
                     label, reason, strong = vision_suggestion(row,results)
-                    status = "pending" if label else ("offline" if not results else "unknown")
+                    status = "pending" if label else "unknown"
+                    if not results:
+                        status = "failed" if seen_images else "offline"
+                        reason = ", ".join(dict.fromkeys(reasons)) or "нет данных"
+                        failures.append(f"№{last} — {reason}")
                     async with pool.acquire() as con:
                         await con.execute("""INSERT INTO shop_photo_review(pid,signature,label,reason,strong,status)
                             VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(pid) DO UPDATE SET
@@ -1687,13 +1773,18 @@ async def vision_batch(message, limit, target):
                     stats["strong"] += int(strong)
                     if scanned % 250 == 0 and scanned < limit:
                         await message.answer(f"Проверено {scanned}. Предложений: {stats['pending']}.")
-                    if scanned >= 10 and scanned == stats["offline"]:
-                        await message.answer("Первые 10 товаров без доступных фото. Останавливаю проверку.")
+                    if "HTTP 429" in reasons or (scanned >= 10 and scanned == len(failures)):
+                        await message.answer("Остановка: лимит запросов или первые 10 товаров не удалось проверить.")
                         vision_cancel.set()
                         break
-        summary = [f"Проверено: {scanned}. Предложений: {stats['pending']}.",
-                   f"Недоступны фото: {stats['offline']}. Две совпавшие надписи и подтверждённый тип: {stats['strong']}."]
-        summary += [f"{k}: {v}" for k,v in stats.items() if k not in ("pending","offline","strong")]
+        summary = [f"Карточек: {scanned}. Фото обработаны у {scanned-len(failures)}. Предложений: {stats['pending']}.",
+                   f"Не загружено: {stats['offline']}. Ошибок обработки: {stats['failed']}."]
+        summary += [f"{k}: {v}" for k,v in stats.items() if k not in ("pending","offline","strong","failed")]
+        summary += failures[:5]
+        if stats["strong"]:
+            summary.append(f"Два подтверждения по надписям: {stats['strong']}.")
+        if not scanned and retry:
+            summary.append("Нет доступных для повтора карточек.")
         if stats["pending"]:
             summary.append("/review — посмотреть предложения.")
         await message.answer("\n".join(summary))
@@ -1744,7 +1835,10 @@ async def vision_command(message: types.Message):
     if vision_job is not None and not vision_job.done():
         return await message.answer("Проверка уже запущена. /vision stop — остановить.")
     target = None
-    if re.fullmatch(r"id [0-9]{1,18}",arg):
+    retry = arg == "retry"
+    if retry:
+        limit = 5
+    elif re.fullmatch(r"id [0-9]{1,18}",arg):
         target, limit = int(arg[3:]), 1
     elif arg == "all":
         limit = 1000000
@@ -1753,7 +1847,7 @@ async def vision_command(message: types.Message):
     else:
         return await message.answer("/vision 5 — пять товаров, /vision all — весь каталог, /vision id 123 — конкретный товар.")
     vision_cancel.clear()
-    vision_job = asyncio.create_task(vision_batch(message,limit,target))
+    vision_job = asyncio.create_task(vision_batch(message,limit,target,retry))
 
 
 @dp.message_handler(commands=["start"], state="*")
