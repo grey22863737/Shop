@@ -970,7 +970,7 @@ def extract_category_albums(html: str):
     return albums
 
 
-def extract_album_page_info(html: str, aid: str, store: str):
+def extract_album_page_info(html: str, aid: str, store: str, title_only=False):
     html = str(html or "").replace("\\/", "/").replace("\\u002f", "/").replace("\\u002F", "/").replace("&amp;", "&")
     title = ""
     tm = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
@@ -979,6 +979,8 @@ def extract_album_page_info(html: str, aid: str, store: str):
     title = re.sub(r"\s*\|\s*.*yupoo.*$", "", title, flags=re.I).strip()
     if not title or title.lower() in ("yupoo", "album", "albums") or title.upper().startswith("IMG_"):
         title = f"Product {store} #{aid}"
+    if title_only:
+        return title, ""
     img_url = ""
     og = re.search(r'(?:property|name)=["\']og:image["\'][^>]*content=["\']([^"\']+)', html, re.I) or re.search(r'content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\']og:image["\']', html, re.I)
     if og:
@@ -1960,18 +1962,39 @@ async def import_store(store_url: str, message: types.Message, sub: str):
 
 def ordered_album_photos(html: str):
     """Фото альбома в порядке страницы, без повторов одного снимка в разных размерах."""
-    found = re.findall(r'data-origin-src\s*=\s*["\']([^"\']+)', html or "", re.I)
-    urls = [normalize_img(u) for u in found if "photo.yupoo.com/" in u]
-    if urls and len({photo_key(u) for u in urls}) < MAX_PHOTOS_PER_COLOR:
-        # Some albums mix data-origin-src with lazy images.
-        tags = re.findall(r"<img\b[^>]*>", html or "", re.I)
+    # Preserve source order even if the page mixes original, lazy and regular images.
+    raw = (html or "").replace("\\/", "/")
+    tags = re.findall(r"<img\b[^>]*>", raw, re.I)
+    originals = re.findall(r"""data-origin-src\s*=\s*["']([^"']+)""", raw, re.I)
+    urls = [normalize_img(u) for u in originals if "photo.yupoo.com/" in u]
+    if len({photo_key(u) for u in urls}) < MAX_PHOTOS_PER_COLOR:
+        owners = {photo_key(u).split("/")[0] for u in urls}
+        inline = []
         for tag in tags:
-            if re.search(r"avatar|logo|icon|recommend", tag, re.I):
+            if re.search(r"avatar|logo|icon|recommend|album__cover", tag, re.I):
                 continue
-            if "data-origin-src" not in tag.lower() and re.search(r"data-(?:src|original|lazy-src)=", tag, re.I):
-                urls.extend(extract_all_album_photos(tag))
+            attrs = dict(re.findall(r"""\s([\w-]+)\s*=\s*["']([^"']+)""", tag, re.I))
+            attrs = {k.lower(): v for k, v in attrs.items()}
+            gallery = re.search(r"(?:image|photo|gallery)__(?:img|image|photo)", attrs.get("class", ""), re.I)
+            fields = ("data-origin-src", "data-original", "data-lazy-src", "data-src", "data-original-src")
+            if gallery:
+                fields += ("src",)
+            for field in fields:
+                u = normalize_img(attrs.get(field))
+                if urlparse(u).hostname != "photo.yupoo.com" or not u.startswith("https://"):
+                    continue
+                if owners and photo_key(u).split("/")[0] not in owners:
+                    continue
+                inline.append(u)
+                break
+        if urls and set(map(photo_key, urls)) <= set(map(photo_key, inline)):
+            urls = inline
+        elif urls:
+            urls.extend(inline)
+        elif any(re.search(r"(?:image|photo|gallery)__(?:img|image|photo)", tag, re.I) for tag in tags) and inline:
+            urls = inline
     if not urls:
-        urls = extract_all_album_photos(html)
+        urls = extract_all_album_photos(raw)
     unique = {}
     for u in urls:
         unique.setdefault(photo_key(u), u)
@@ -2093,45 +2116,50 @@ def match_album(aid, photos, linked, index):
 
 async def add_album_photos(url: str, message: types.Message, sub: str):
     async with photo_sync_lock:
-        await sync_existing(url, message, sub)
+        async with ClientSession(headers={"User-Agent": "Mozilla/5.0",
+                                         "Referer": f"https://{sub}.x.yupoo.com/"}) as session:
+            await sync_existing(url, message, sub, session)
 
 
-async def sync_page(url, listing=False):
+async def sync_page(url, listing=False, session=None):
     """Bound concurrency and back off together when the supplier asks us to wait."""
     global supplier_pause
+    if session is None:
+        async with ClientSession(headers={"User-Agent": "Mozilla/5.0",
+                                         "Referer": "https://" + urlparse(url).netloc + "/"}) as client:
+            return await sync_page(url, listing, client)
     for attempt in range(4):
         async with sync_slots:
             await asyncio.sleep(max(0, supplier_pause - time.monotonic()))
             try:
-                async with ClientSession(headers={"User-Agent": "Mozilla/5.0", "Referer": "https://" + urlparse(url).netloc + "/"}) as session:
-                    async with session.get(url, timeout=25) as response:
-                        status = response.status
-                        if status in (401, 403, 404, 410):
-                            return None, f"HTTP {status}"
-                        reason = f"HTTP {status}"
-                        if status == 429:
-                            delay = response.headers.get("Retry-After", "")
-                            delay = int(delay) if delay.isdigit() else 20 * (attempt+1)
-                            supplier_pause = time.monotonic() + max(5, delay)
-                            if delay > 120:
-                                return None, reason
-                        if status == 200:
-                            html = await response.text(errors="ignore")
-                            if re.search(r"<title[^>]*>[^<]*(captcha|access denied|just a moment|安全验证)", html, re.I):
-                                return None, "Проверка доступа"
-                            if "album is not exist" in html:
-                                return None, "Альбом недоступен"
-                            if listing == "menu" and "/categories/" in html:
+                async with session.get(url, timeout=25) as response:
+                    status = response.status
+                    if status in (401, 403, 404, 410):
+                        return None, f"HTTP {status}"
+                    reason = f"HTTP {status}"
+                    if status == 429:
+                        delay = response.headers.get("Retry-After", "")
+                        delay = int(delay) if delay.isdigit() else 20 * (attempt+1)
+                        supplier_pause = time.monotonic() + max(5, delay)
+                        if delay > 120:
+                            return None, reason
+                    if status == 200:
+                        html = await response.text(errors="ignore")
+                        if re.search(r"<title[^>]*>[^<]*(captcha|access denied|just a moment|安全验证)", html, re.I):
+                            return None, "Проверка доступа"
+                        if "album is not exist" in html:
+                            return None, "Альбом недоступен"
+                        if listing == "menu" and "/categories/" in html:
+                            return html, ""
+                        if listing:
+                            if re.search(r"/albums/\d+|album__main|pagination|album__empty|暂无相册", html.replace("\\/", "/"), re.I):
                                 return html, ""
-                            if listing:
-                                if re.search(r"/albums/\d+|album__main|pagination|album__empty|暂无相册", html.replace("\\/", "/"), re.I):
-                                    return html, ""
-                                reason = "Нет списка"
-                            else:
-                                photos = ordered_album_photos(html)
-                                if photos:
-                                    return (html, photos), ""
-                                reason = "Нет фото"
+                            reason = "Нет списка"
+                        else:
+                            photos = ordered_album_photos(html)
+                            if photos:
+                                return (html, photos), ""
+                            return None, "Нет фото"
             except Exception as exc:
                 reason = type(exc).__name__
         if attempt < 3:
@@ -2143,7 +2171,36 @@ sync_slots = asyncio.Semaphore(2)
 supplier_pause = 0.0
 
 
-async def sync_existing(url, message, sub):
+async def sync_workers(items, action, count=4):
+    queue = iter(items)
+    async def worker():
+        for item in queue:
+            await action(item)
+    tasks = [asyncio.create_task(worker()) for _ in range(count)]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def full_gallery(row):
+    try:
+        groups = photo_groups(row)
+        return bool(groups) and all(
+            len({photo_key(u) for u in arr if u}) >= MAX_PHOTOS_PER_COLOR for arr in groups.values()
+        )
+    except (ValueError, TypeError):
+        return False
+
+
+async def sync_existing(url, message, sub, session=None):
+    async def fetch(url, listing=False):
+        if session is None:
+            return await sync_page(url, listing)
+        return await sync_page(url, listing, session)
+
     from collections import Counter
     import shutil
     try:
@@ -2154,7 +2211,7 @@ async def sync_existing(url, message, sub):
         return await message.reply(f"Не удалось подготовить supplier_hint ({type(exc).__name__}). Обход не запущен. Проверьте права на таблицу products и журнал shop.")
     preview = (message.text or "").startswith("/preview")
     repair = (message.text or "").startswith("/repair")
-    ocr = (message.text or "").startswith(("/brands", "/repair"))
+    ocr = (message.text or "").startswith("/brands")
     if ocr and not shutil.which("tesseract"):
         ocr = False
         await message.reply("Нет Tesseract. Проверю фото и названия без чтения надписей.")
@@ -2189,9 +2246,9 @@ async def sync_existing(url, message, sub):
     while not single:
         reason = ""
         try:
-            html, reason = await sync_page(f"{url}{'&' if '?' in url else '?'}page={page}", True)
+            html, reason = await fetch(f"{url}{'&' if '?' in url else '?'}page={page}", True)
             if from_db and reason == "HTTP 404":
-                html, reason = await sync_page(f"{url.rstrip('/')}?page={page}", True)
+                html, reason = await fetch(f"{url.rstrip('/')}?page={page}", True)
             if reason:
                 log.warning("Supplier %s page %s: %s", sub, page, reason)
             if not html or re.search(r"<title[^>]*>[^<]*(captcha|access denied|just a moment|安全验证)", html, re.I):
@@ -2248,51 +2305,126 @@ async def sync_existing(url, message, sub):
     del rows
     if from_db and not ids:
         return await message.reply(f"Нет прямых привязок к {sub}. Запусти /brands https://{sub}.x.yupoo.com")
-    if from_db and len(ids - live) > 0:
+    total_ids = len(ids)
+    full = {aid for aid in ids if all(full_gallery(row) for row in linked[aid])} if from_db else set()
+    ids.difference_update(full)
+    if from_db:
+        await message.reply(f"В базе {total_ids}. Уже по 12 фото: {len(full)}. Проверю: {len(ids)}.")
+    async def scan_categories():
         if not categories:
-            menu, _ = await sync_page(f"https://{sub}.x.yupoo.com/categories", listing="menu")
+            menu, _ = await fetch(f"https://{sub}.x.yupoo.com/categories", listing="menu")
             if menu:
                 categories.update(re.findall(r"/categories/(\d+)", menu))
-        if categories:
-            await message.reply(f"В общем списке {len(live)} альбомов. Сверяю категории: {len(categories)}.")
-        for cat in sorted(categories):
+        if not categories:
+            return
+        # Cache only completed category indexes. Album contents are always checked separately.
+        from pathlib import Path
+        import tempfile
+        cache_enabled = True
+        folder = Path(".")
+        try:
+            folder = Path.home() / ".cache" / "shop-yupoo"
+            folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        except (OSError, RuntimeError):
+            cache_enabled = False
+        finished = cached = 0
+        targets = sorted(categories)
+        await notice(f"Сверяю {len(targets)} категорий. Уже добавлено фото: {details['photos']}.")
+        async def scan(cat):
+            nonlocal finished, cached
+            path = folder / f"{sub}-{cat}.json.gz"
+            if cache_enabled:
+                try:
+                    if 0 <= time.time() - path.stat().st_mtime < 4 * 3600:
+                        with gzip.open(path, "rt", encoding="utf8") as f:
+                            entries = json.load(f)
+                        for aid, key, suffix in entries:
+                            if not aid.isdigit():
+                                continue
+                            live.add(aid)
+                            if key:
+                                covers.setdefault(key, set()).add(aid)
+                            if suffix is not None:
+                                routes.setdefault(aid, suffix)
+                        cached += 1
+                        return
+                except (OSError, EOFError, TypeError, ValueError, AttributeError):
+                    pass
             seen_cat = set()
+            entries = []
             for number in range(1, 301):
                 link = f"https://{sub}.x.yupoo.com/categories/{cat}?page={number}"
-                body, reason = await sync_page(link, True)
+                body, reason = await fetch(link, True)
                 if not body:
                     page_reasons["Категории " + reason] += 1
-                    break
+                    return
                 albums = extract_category_albums(body)
                 fresh = {a["album_id"] for a in albums} - seen_cat
                 if not fresh:
-                    break
+                    return
                 seen_cat.update(fresh)
                 live.update(fresh)
                 record_page(body, albums)
+                for a in albums:
+                    aid = a["album_id"]
+                    entries.append((aid, photo_key(a["cover_url"]), routes.get(aid)))
                 if not re.search(rf"[?&;]page={number+1}(?!\d)", body):
                     break
-        await message.reply(f"Список собран. Прямых совпадений: {len(ids & live)} из {len(ids)}. Проверяю фото.")
+            else:
+                return
+            if cache_enabled and entries:
+                try:
+                    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
+                        f.write(gzip.compress(json.dumps(entries).encode(), 1))
+                    os.replace(f.name, path)
+                except OSError:
+                    log.warning("Cannot save category cache")
+        async def one(cat):
+            nonlocal finished
+            await scan(cat)
+            finished += 1
+            if finished % 50 == 0 or time.monotonic() - last_update > 90:
+                await progress(f"Категории: {finished}/{len(targets)}, из кэша: {cached}. "
+                               f"Найдено прямых совпадений: {len(ids & live)}.")
+        await sync_workers(targets, one)
+        await notice(f"Категорий: {finished}, из кэша: {cached}. Прямых совпадений: {len(ids & live)} из {len(ids)}.")
     stats, details = Counter(), Counter()
     problems = []
+    retry_missing = {}
+    scanning_initial = False
+    progress_msg = None
+    last_update = 0.0
+
+    async def notice(text):
+        try:
+            return await message.reply(text)
+        except Exception:
+            log.warning("Не удалось отправить прогресс")
+
+    async def progress(text, force=False):
+        nonlocal progress_msg, last_update
+        now = time.monotonic()
+        if not force and now - last_update < 45:
+            return
+        last_update = now
+        if progress_msg is not None:
+            try:
+                await progress_msg.edit_text(text)
+                return
+            except Exception:
+                pass
+        progress_msg = await notice(text)
 
     async def fetch_current(aid):
         root = f"https://{sub}.x.yupoo.com/albums/{aid}"
         for suffix in dict.fromkeys((routes.get(aid, "?uid=1"), "?uid=1", "")):
-            result, reason = await sync_page(root + suffix)
+            result, reason = await fetch(root + suffix)
             if result or reason not in ("HTTP 404", "Альбом недоступен"):
                 return result, reason
         return None, reason
 
     async def process(aid):
         try:
-            if from_db and all(
-                (r["title"] or brand_of(r["name"]) or brand_of(r["supplier_hint"]))
-                and (groups := photo_groups(r))
-                and all(len({photo_key(u) for u in arr}) >= MAX_PHOTOS_PER_COLOR for arr in groups.values())
-                for r in linked[aid]
-            ):
-                return "Без изменений"
             saved = set()
             candidates = set()
             if from_db:
@@ -2314,8 +2446,13 @@ async def sync_existing(url, message, sub):
             if len(local) == 1:
                 result, reason = ("", list({photo_key(u): u for u in local[0]}.values())), ""
                 details["local"] += 1
+            elif aid in retry_missing:
+                result, reason = None, retry_missing[aid]
             else:
                 result, reason = await fetch_current(aid)
+            if scanning_initial and not result and reason in ("HTTP 404", "Альбом недоступен"):
+                retry_missing[aid] = reason
+                return None
             if not result and reason in ("HTTP 404", "Альбом недоступен") and len(candidates) == 1:
                 replacement = next(iter(candidates))
                 # Only read the replacement gallery. Never move its ID or overwrite its owner.
@@ -2337,8 +2474,9 @@ async def sync_existing(url, message, sub):
                 return "Нет связи" if pairs == [] else "Неоднозначно"
             if any(not r["active"] for r, _ in pairs):
                 return "Неактивные"
-            title = unescape(extract_album_page_info(html, aid, sub)[0]) if html else ""
+            title = unescape(extract_album_page_info(html, aid, sub, title_only=True)[0]) if html else ""
             changes = []
+            offered = 0
             for r, own in pairs:
                 cp = photo_groups(r)
                 if len(cp) > 1:
@@ -2368,6 +2506,7 @@ async def sync_existing(url, message, sub):
                 seen = {photo_key(u) for arr in cp.values() for u in arr}
                 extra = []
                 for key, candidates in blocks.items():
+                    offered = max(offered, len({photo_key(u) for u in candidates}))
                     fresh = [u for u in candidates if photo_key(u) not in seen]
                     fresh = fresh[:max(0, MAX_PHOTOS_PER_COLOR-len(cp[key]))]
                     cp[key].extend(fresh)
@@ -2388,8 +2527,11 @@ async def sync_existing(url, message, sub):
                         desc = ((desc or "") + " " + dims).strip()
                 if extra or cover != r["photo_url"] or hint != old or desc != r["description"]:
                     changes.append((r, json.dumps(cp, ensure_ascii=False), desc, hint, len(extra), bool(brand and brand != brand_of(old)), cover))
+            photo_status = ("Найдено до 5 фото" if offered <= 5 else
+                            "Найдено 6–11 фото" if offered < MAX_PHOTOS_PER_COLOR else
+                            "Нет новых уникальных фото")
             if not changes:
-                return "Без изменений"
+                return photo_status if from_db else "Без изменений"
             if not preview:
                 async with pool.acquire() as con, con.transaction():
                     for r, cp, desc, hint, _, _, cover in changes:
@@ -2404,6 +2546,9 @@ async def sync_existing(url, message, sub):
             details["photos"] += sum(c[4] for c in changes)
             details["cards"] += sum(bool(c[4]) for c in changes)
             details["brands"] += sum(c[5] for c in changes)
+            if from_db and not any(c[4] for c in changes):
+                details["metadata"] += 1
+                return photo_status
             return "Будет обновлено" if preview else "Обновлено"
         except Exception as exc:
             log.warning("album %s: %s", aid, exc)
@@ -2411,28 +2556,38 @@ async def sync_existing(url, message, sub):
 
     async def handle(aid):
         status = await process(aid)
+        if status is None:
+            return
         stats[status] += 1
         done = sum(stats.values())
-        if done % 250 == 0 and done < len(ids):
-            try:
-                await message.reply(f"Проверено {done} из {len(ids)}. Новых фото: {details['photos']}")
-            except Exception:
-                log.warning("Не удалось отправить прогресс")
-        if status not in ("Обновлено", "Будет обновлено", "Без изменений"):
+        if status not in ("Обновлено", "Будет обновлено", "Без изменений", "Найдено до 5 фото",
+                          "Найдено 6–11 фото", "Нет новых уникальных фото"):
             problems.append(f"{status}\thttps://{sub}.x.yupoo.com/albums/{aid}")
+        if done == 1 or done % 10 == 0 or time.monotonic() - last_update >= 90:
+            reasons = ", ".join(f"{k}: {v}" for k,v in stats.most_common(5))
+            await progress(f"Проверено {done} из {len(ids)}. Новых фото: {details['photos']}\n{reasons}")
+
     try:
         if from_db:
-            # Missing albums are independent. A series of 404s must not discard the rest.
-            def priority(aid):
-                if aid in live:
-                    return 0
-                if any(photo_key(row["photo_url"]) in covers for row in linked[aid]):
-                    return 1
-                return 2
-            pending = sorted(ids, key=lambda a: (priority(a), -int(a)))
-            await run_album_batches(pending, handle)
+            # Start with known albums, then index categories only for the remaining rows.
+            initial = ids & live
+            remaining = ids - initial
+            if initial:
+                scanning_initial = True
+                await sync_workers(sorted(initial, key=int, reverse=True), handle)
+                scanning_initial = False
+                remaining.update(retry_missing)
+            if remaining:
+                await scan_categories()
+                def priority(aid):
+                    if aid in live:
+                        return 0
+                    if any(photo_key(row["photo_url"]) in covers for row in linked[aid]):
+                        return 1
+                    return 2
+                await sync_workers(sorted(remaining, key=lambda a: (priority(a), -int(a))), handle)
         else:
-            await run_album_batches(sorted(ids, key=lambda a: a not in linked), handle)
+            await sync_workers(sorted(ids, key=lambda a: a not in linked), handle)
     finally:
         if not preview:
             async with catalog_lock:
@@ -2440,6 +2595,7 @@ async def sync_existing(url, message, sub):
                 refresh_catalog()
     report = ["Предпросмотр" if preview else "Проверка завершена", f"Альбомов к проверке: {len(ids)}"]
     if from_db:
+        report.append(f"Уже по 12 фото: {len(full)}. Обновлены только данные: {details['metadata']}")
         report.append(f"Совпадений в базе: {details['local']}")
         report.append(f"В списке поставщика: {len(live)}. Найдено по фото: {details['recovered']}")
     report.extend(f"{k}: {v}" for k,v in stats.items())
@@ -2449,6 +2605,8 @@ async def sync_existing(url, message, sub):
         report.append("⚠️ Список неполный. Ошибки страниц: " + str(page_errors[:30]))
     report.extend(f"Страницы — {reason}: {count}" for reason, count in page_reasons.items())
     report.insert(1, f"Поставщик: {sub}")
+    if progress_msg:
+        await progress(f"Проверено {sum(stats.values())} из {len(ids)}. Новых фото: {details['photos']}", True)
     await message.reply("\n".join(report))
     if problems:
         await message.reply_document(InputFile(io.BytesIO("\n".join(sorted(problems)).encode()), filename="albums.txt"))
