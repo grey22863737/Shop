@@ -329,6 +329,27 @@ SIZE_RANGE_RE = r"(?<![\d.])(?:3[5-9]|4[0-2])(?:\.5)?\s*[-–—~]\s*4[0-8](?:\.
 
 
 # Keep supplier names intact for variant matching, search and order records.
+from functools import lru_cache
+
+# Only explicit supplier spellings. Short ambiguous initials are left for OCR.
+ALIASES = {
+    "chromehearts": "Chrome Hearts", "chromeheart": "Chrome Hearts",
+    "chromhearts": "Chrome Hearts", "chom": "Chrome Hearts", "chrom": "Chrome Hearts",
+    "克罗心": "Chrome Hearts", "supreme": "Supreme", "stussy": "Stussy",
+    "offwhite": "Off-White", "newbalance": "New Balance", "blcg": "Balenciaga",
+    "balenciaga": "Balenciaga", "nike": "Nike", "adidas": "Adidas",
+    "louisvuitton": "Louis Vuitton", "stoneisland": "Stone Island",
+    "thenorthface": "The North Face", "ralphlauren": "Ralph Lauren",
+}
+MASKED = re.compile(r"克罗心|(?<![a-z0-9])(?:" + "|".join(
+    r"[\s.*_/-]*".join(k) for k in sorted(ALIASES, key=len, reverse=True)
+) + r")(?![a-z0-9])", re.I)
+
+
+def canonical_label(value):
+    return MASKED.sub(lambda m: ALIASES[re.sub(r"[\s.*_/-]", "", m[0].lower())], value or "")
+
+
 CARD_BRAND = re.compile(
     r"\b(?:supreme|s[.*_-]?p[.*_-]?e|tom ford|nike|adidas|new balance|air jordan|jordan|"
     r"asics|reebok|puma|salomon|vans|converse|balenciaga|gucci|dior|prada|louis vuitton|"
@@ -367,8 +388,9 @@ def card_type(raw):
     return CARD_TYPES[match.lastindex - 1][:3] if match else None
 
 
+@lru_cache(maxsize=8192)
 def brand_of(raw):
-    match = CARD_BRAND.search(raw or "")
+    match = CARD_BRAND.search(canonical_label(raw))
     if not match:
         return ""
     word = match.group().lower()
@@ -626,12 +648,15 @@ SHOE_MODELS = (
 )
 
 
+@lru_cache(maxsize=8192)
 def shoe_model(name: str):
     for pattern, title in SHOE_MODELS:
         m = re.search(pattern, name, re.I)
         if not m:
             continue
         if m.groups():
+            if not any(m.groups()):
+                continue
             g = " ".join(x for x in m.groups() if x)
             g = g.upper().replace("V", "v") if g[0].isdigit() else g.title()
             title = title.format("2002R" if g == "2002" else g)
@@ -804,6 +829,7 @@ def group_variants(items):
 
 
 def parse_price_sizes_cat(title: str, aid: str = ""):
+    title = canonical_label(title)
     price_cny = YUPOO_FIXED_CNY
     m_p = re.search(PRICE_RE, title or "", re.I)
     if m_p:
@@ -1935,7 +1961,17 @@ async def import_store(store_url: str, message: types.Message, sub: str):
 def ordered_album_photos(html: str):
     """Фото альбома в порядке страницы, без повторов одного снимка в разных размерах."""
     found = re.findall(r'data-origin-src\s*=\s*["\']([^"\']+)', html or "", re.I)
-    urls = [normalize_img(u) for u in found if "photo.yupoo.com/" in u] or extract_all_album_photos(html)
+    urls = [normalize_img(u) for u in found if "photo.yupoo.com/" in u]
+    if urls and len({photo_key(u) for u in urls}) < MAX_PHOTOS_PER_COLOR:
+        # Some albums mix data-origin-src with lazy images.
+        tags = re.findall(r"<img\b[^>]*>", html or "", re.I)
+        for tag in tags:
+            if re.search(r"avatar|logo|icon|recommend", tag, re.I):
+                continue
+            if "data-origin-src" not in tag.lower() and re.search(r"data-(?:src|original|lazy-src)=", tag, re.I):
+                urls.extend(extract_all_album_photos(tag))
+    if not urls:
+        urls = extract_all_album_photos(html)
     unique = {}
     for u in urls:
         unique.setdefault(photo_key(u), u)
@@ -2060,6 +2096,51 @@ async def add_album_photos(url: str, message: types.Message, sub: str):
         await sync_existing(url, message, sub)
 
 
+async def sync_page(url, listing=False):
+    """Bound concurrency and back off together when the supplier asks us to wait."""
+    global supplier_pause
+    for attempt in range(4):
+        async with sync_slots:
+            await asyncio.sleep(max(0, supplier_pause - time.monotonic()))
+            try:
+                async with ClientSession(headers={"User-Agent": "Mozilla/5.0", "Referer": "https://" + urlparse(url).netloc + "/"}) as session:
+                    async with session.get(url, timeout=25) as response:
+                        status = response.status
+                        if status in (401, 403, 404, 410):
+                            return None, f"HTTP {status}"
+                        reason = f"HTTP {status}"
+                        if status == 429:
+                            delay = response.headers.get("Retry-After", "")
+                            delay = int(delay) if delay.isdigit() else 20 * (attempt+1)
+                            supplier_pause = time.monotonic() + max(5, delay)
+                            if delay > 120:
+                                return None, reason
+                        if status == 200:
+                            html = await response.text(errors="ignore")
+                            if re.search(r"<title[^>]*>[^<]*(captcha|access denied|just a moment|安全验证)", html, re.I):
+                                return None, "Проверка доступа"
+                            if "album is not exist" in html:
+                                return None, "Альбом недоступен"
+                            if listing:
+                                if re.search(r"/albums/\d+|album__main|pagination|album__empty|暂无相册", html.replace("\\/", "/"), re.I):
+                                    return html, ""
+                                reason = "Нет списка"
+                            else:
+                                photos = ordered_album_photos(html)
+                                if photos:
+                                    return (html, photos), ""
+                                reason = "Нет фото"
+            except Exception as exc:
+                reason = type(exc).__name__
+        if attempt < 3:
+            await asyncio.sleep(3 * 2**attempt)
+    return None, reason
+
+
+sync_slots = asyncio.Semaphore(2)
+supplier_pause = 0.0
+
+
 async def sync_existing(url, message, sub):
     from collections import Counter
     import shutil
@@ -2070,14 +2151,17 @@ async def sync_existing(url, message, sub):
         log.exception("Supplier hint migration failed")
         return await message.reply(f"Не удалось подготовить supplier_hint ({type(exc).__name__}). Обход не запущен. Проверьте права на таблицу products и журнал shop.")
     preview = (message.text or "").startswith("/preview")
-    ocr = (message.text or "").startswith("/brands")
+    repair = (message.text or "").startswith("/repair")
+    ocr = (message.text or "").startswith(("/brands", "/repair"))
     if ocr and not shutil.which("tesseract"):
-        return await message.reply("Для чтения надписей нужен Tesseract с языком eng.")
+        ocr = False
+        await message.reply("Нет Tesseract. Проверю фото и названия без чтения надписей.")
     if ocr:
         proc = await asyncio.create_subprocess_exec("tesseract","--list-langs",stdout=-1,stderr=-1)
         out, err = await proc.communicate()
         if b"eng" not in (out+err).splitlines():
-            return await message.reply("У Tesseract отсутствует язык eng.")
+            ocr = False
+            await message.reply("Нет языка eng. Проверю фото и названия без чтения надписей.")
     await message.reply("⏳ Проверяю страницы и карточки…")
     url = re.sub(r"([?&])page=\d+&?", r"\1", url.split("#")[0]).rstrip("?&")
     single = re.search(r"/albums/(\d+)", url)
@@ -2085,14 +2169,20 @@ async def sync_existing(url, message, sub):
     if not urlparse(url).path.strip("/"):
         url = f"https://{sub}.x.yupoo.com/albums"
     page_errors = []
+    page_reasons = Counter()
     page = 1
-    while not single:
+    from_db = repair and not single and urlparse(url).path.rstrip("/") == "/albums"
+    while not single and not from_db:
+        reason = ""
         try:
-            html, _, _ = await fetch_text_parallel(f"{url}{'&' if '?' in url else '?'}page={page}")
+            html, reason = await sync_page(f"{url}{'&' if '?' in url else '?'}page={page}", True)
+            if reason:
+                log.warning("Supplier %s page %s: %s", sub, page, reason)
             if not html or re.search(r"<title[^>]*>[^<]*(captcha|access denied|just a moment|安全验证)", html, re.I):
                 raise ValueError("empty or blocked page")
             new = {a["album_id"] for a in extract_category_albums(html)} - ids
-        except Exception:
+        except Exception as exc:
+            page_reasons[reason or type(exc).__name__] += 1
             page_errors.append(page)
             if page_errors[-3:] == [page-2, page-1, page]:
                 break
@@ -2104,7 +2194,7 @@ async def sync_existing(url, message, sub):
             page_errors.append(page)
         ids.update(new)
         page += 1
-    if not ids:
+    if not ids and not from_db and not page_errors:
         return await message.reply("⚠️ Не удалось прочитать список альбомов.")
     async with pool.acquire() as con:
         rows = await con.fetch("""SELECT id, active, description, name, title, album_id, photo_url,
@@ -2118,19 +2208,34 @@ async def sync_existing(url, message, sub):
             urls = [u for arr in photo_groups(r).values() for u in arr]
         except Exception:
             urls = []
+        if m and (from_db or (page_errors and urlparse(url).path.rstrip("/") == "/albums")):
+            if r["active"] and any((u or "").lower().startswith("https://photo.yupoo.com/" + sub.lower() + "/")
+                                   for u in urls + [r["photo_url"]]):
+                ids.add(m[1])
+        if from_db:
+            continue
         for u in set(urls + [r["photo_url"]]):
             if u and "photo.yupoo.com/" in u:
                 index.setdefault(photo_key(u), []).append(r)
     del rows
+    if from_db and not ids:
+        return await message.reply(f"Нет прямых привязок к {sub}. Запусти /brands https://{sub}.x.yupoo.com")
     stats, details = Counter(), Counter()
     problems = []
 
     async def process(aid):
         try:
-            html, _, _ = await fetch_text_parallel(f"https://{sub}.x.yupoo.com/albums/{aid}?uid=1")
-            photos = ordered_album_photos(html)
-            if not photos:
-                raise ValueError("нет фото")
+            if from_db and all(
+                (r["title"] or brand_of(r["name"]) or brand_of(r["supplier_hint"]))
+                and (groups := photo_groups(r))
+                and all(len({photo_key(u) for u in arr}) >= MAX_PHOTOS_PER_COLOR for arr in groups.values())
+                for r in linked[aid]
+            ):
+                return "Без изменений"
+            result, reason = await sync_page(f"https://{sub}.x.yupoo.com/albums/{aid}?uid=1")
+            if not result:
+                return reason
+            html, photos = result
             pairs = match_album(aid, photos, linked, index)
             if not pairs:
                 return "Нет связи" if pairs == [] else "Неоднозначно"
@@ -2206,7 +2311,7 @@ async def sync_existing(url, message, sub):
             return "Будет обновлено" if preview else "Обновлено"
         except Exception as exc:
             log.warning("album %s: %s", aid, exc)
-            return "Ошибки"
+            return "Ошибка " + type(exc).__name__ + (": " + str(exc) if isinstance(exc, ValueError) and str(exc) == "карточка изменилась" else "")
 
     async def handle(aid):
         status = await process(aid)
@@ -2224,13 +2329,16 @@ async def sync_existing(url, message, sub):
     finally:
         if not preview:
             async with catalog_lock:
-                catalog_cache["bodies"] = None
-    report = ["Предпросмотр" if preview else "Проверка завершена", f"Альбомов на сайте: {len(ids)}"]
+                catalog_cache["time"] = float("-inf")
+                refresh_catalog()
+    report = ["Предпросмотр" if preview else "Проверка завершена", f"Альбомов к проверке: {len(ids)}"]
     report.extend(f"{k}: {v}" for k,v in stats.items())
     report.extend([f"Карточек с новыми фото: {details['cards']}", f"Новых фото: {details['photos']}",
                    f"Карточек с новым брендом: {details['brands']}"])
     if page_errors:
         report.append("⚠️ Список неполный. Ошибки страниц: " + str(page_errors[:30]))
+    report.extend(f"Страницы — {reason}: {count}" for reason, count in page_reasons.items())
+    report.insert(1, f"Поставщик: {sub}")
     await message.reply("\n".join(report))
     if problems:
         await message.reply_document(InputFile(io.BytesIO("\n".join(sorted(problems)).encode()), filename="albums.txt"))
@@ -2773,9 +2881,10 @@ function isFav(p) { return idsOf(p).some(i => favoriteIds.has(Number(i))); }
 function variantId() { return currentProduct.color_src?.[selectedColor]?.[0] ?? currentProduct.id; }
 async function loadCatalog() {
   const u = tg.initDataUnsafe?.user;
+  const favoritesReady = loadFavorites();
   const res = await fetch("/api/catalog" + (u ? "?user_id="+encodeURIComponent(u.id)+"&username="+encodeURIComponent(u.username||"") : ""));
   const data = await res.json();
-  await loadFavorites();
+  await favoritesReady;
   if (Array.isArray(data)) {
     products = data; totalProducts = data.length;
   } else {
@@ -3515,13 +3624,24 @@ async def catalog_reset_middleware(request, handler):
     return response
 
 
+def refresh_catalog():
+    task = catalog_cache.get("task")
+    if task is None or task.done():
+        async def refresh():
+            try:
+                await rebuild_catalog()
+            except Exception:
+                log.exception("Catalog background refresh failed")
+        catalog_cache["task"] = asyncio.create_task(refresh())
+
+
 async def get_catalog_bodies():
     bodies = catalog_cache["bodies"]
     if bodies is None:
         return await rebuild_catalog()
     loop = asyncio.get_running_loop()
     if loop.time() - catalog_cache["time"] > CATALOG_TTL:
-        return await rebuild_catalog()
+        refresh_catalog()
     return bodies
 
 
@@ -3540,6 +3660,24 @@ async def rebuild_catalog():
         return catalog_cache["bodies"]
 
 
+def supplier_group(category, name, brand, display, fallback):
+    # Use the source title, before the shorter display name drops model details.
+    model = shoe_model(name) if category == "Обувь" else None
+    if model:
+        return (category, brand, "shoe", model.casefold())
+    kind = card_type(name) or card_type(display)
+    core = re.sub(COLOR_RE, " ", name, flags=re.I)
+    core = CARD_PATTERN.sub(" ", CARD_BRAND.sub(" ", core))
+    core = re.sub(r"\b(?:colou?r(?:way)?|print|pattern|принт|рисунок)\s*#?\s*\d+\b", " ", core, flags=re.I)
+    core = re.sub(r"\b(?:ч[её]рн|бел|син|красн|сер)(?:ый|ая|ое|ие|ий|яя)\b", " ", core, flags=re.I)
+    words = " ".join(re.findall(r"[a-zа-яё0-9]+", core.casefold()))
+    if brand and kind and kind[0] == category:
+        return (category, brand, kind[1], words)
+    if name_key(category, words):
+        return (category, brand, display, words)
+    return (category, brand, display, fallback) if fallback else None
+
+
 def build_catalog(rows):
     data = []
     for r in rows:
@@ -3552,18 +3690,13 @@ def build_catalog(rows):
         if not has_photo:
             continue
         pb = product_bundle(r)
-        cp = {}
-        if r["color_photos"]:
-            try:
-                cp = json.loads(r["color_photos"])
-            except Exception:
-                cp = {}
+        cp = cp_check if isinstance(cp_check, dict) else {}
         supplier = r["source"] == "yupoo" and r["album_id"] != "hoodie_main"
         if supplier and not r["category_manual"]:
             corrected = explicit_category(r["name"]) or explicit_category(r["supplier_hint"] or "")
             if corrected and corrected != r["category"]:
                 r = dict(r, category=corrected)
-        name = model_name(r["name"]) if supplier else public_name(r["name"])
+        name = model_name(canonical_label(r["name"])) if supplier else public_name(r["name"])
         name = english_name(name, r["category"], r["id"])
         title = merge_title(r["category"], f"{r['name']} {name}", r["description"] or "")
         if title:
@@ -3575,6 +3708,9 @@ def build_catalog(rows):
         if r["title"]:
             title, key = r["title"], (r["category"], "title", r["title"].lower())
         raw_brand = brand_of(r["title"]) or brand_of(r["name"]) or brand_of(r["supplier_hint"]) or brand_of(r["description"])
+        shoe = shoe_model(name) if supplier and r["category"] == "Обувь" else None
+        if shoe and not raw_brand:
+            raw_brand = brand_of(shoe)
         data.append({
             "brand": raw_brand,
             "_manual": r["title"],
@@ -3594,14 +3730,20 @@ def build_catalog(rows):
         })
         if supplier and not r["title"]:
             raw = " ".join([r["name"] or "", r["supplier_hint"] or "", r["description"] or ""])
-            display = card_name(raw, r["category"])
+            display = card_name(canonical_label(raw), r["category"])
+            if shoe:
+                display = shoe + " / " + (card_type(raw) or ("", "", "Кроссовки"))[2]
+                if raw_brand and raw_brand.lower() not in shoe.lower():
+                    display = raw_brand + " " + display
+            data[-1]["_supplier"] = True
             measures = measurements(r["description"]) or measurements(r["name"])
             data[-1]["_display"] = display
             data[-1]["description"] = display + (f" · Замеры: {measures}" if measures else "")
-    merge_same_names(data)
+    merge_same_names([x for x in data if not x.get("_supplier")])
     for item in data:
-        if item["_key"] and not item["_manual"]:
-            item["_key"] = (item["_key"], item["brand"], item.get("_display"))
+        if item.pop("_supplier", False):
+            item["_key"] = supplier_group(item["category"], item["name"], item["brand"],
+                                           item["_display"], item["_key"])
     data = group_variants(data)
     total = sum(len(x["ids"]) for x in data)
     photos = {}
@@ -3612,8 +3754,10 @@ def build_catalog(rows):
             x["colors"] = ",".join(cp)
         x["n"] = len(next(iter(cp.values()), [])) or 1
         photos[x["id"]] = json.dumps(cp)
-    bodies = {admin: gzip.compress(json.dumps({"items": data, "total": total, "is_admin": admin}).encode(), 5)
-              for admin in (False, True)}
+    payload = json.dumps({"items": data, "total": total}, ensure_ascii=False, separators=(",", ":")).encode()[:-1]
+    bodies = {admin: gzip.compress(payload + b',"is_admin":' + flag + b'}', 3, mtime=0)
+              for admin, flag in ((False, b"false"), (True, b"true"))}
+    bodies["covers"] = {r["id"]: r["photo_url"] for r in rows if r["photo_url"]}
     bodies["photos"] = photos
     return bodies
 
@@ -3695,8 +3839,12 @@ async def handle_my_orders_api(request):
 
 async def handle_img(request):
     pid = int(request.match_info["pid"])
-    async with pool.acquire() as con:
-        row = await con.fetchrow("SELECT photo_id, photo_url FROM products WHERE id=$1", pid)
+    cached = (catalog_cache["bodies"] or {}).get("covers", {}).get(pid)
+    if cached:
+        row = {"photo_url": cached}
+    else:
+        async with pool.acquire() as con:
+            row = await con.fetchrow("SELECT photo_id, photo_url FROM products WHERE id=$1", pid)
     if row and row["photo_url"]:
         if request.query.get("w") and (small := await yupoo_small(row["photo_url"])):
             return small
@@ -4049,6 +4197,7 @@ async def main():
         statement_cache_size=0
     )
     await init_db()
+    refresh_catalog()
     await bot.delete_webhook(drop_pending_updates=True)
 
     full_url = webapp_full_url()
