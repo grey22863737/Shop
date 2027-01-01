@@ -63,7 +63,7 @@ log = logging.getLogger("shop_bot")
 bot = Bot(token=BOT_TOKEN, parse_mode=types.ParseMode.HTML)
 dp = Dispatcher(bot, storage=MemoryStorage())
 
-CATEGORIES = ["Обувь", "Верхняя одежда", "Нижняя одежда", "Аксессуары"]
+CATEGORIES = ["Обувь", "Шлёпанцы", "Футболки", "Кофты", "Верхняя одежда", "Нижняя одежда", "Аксессуары"]
 STATUSES = ["Принят", "Оформление", "Отправка", "Отправлен", "В пути", "Доставлен", "Отменён"]
 EMOJI_IDS = {"catalog": "5436318760006863764", "cart": "5938492039971737551", "fav": "6030425896546996257",
              "orders": "5778672437122045013", "reviews": "6037421444789440735", "support": "5891207662678317861",
@@ -138,7 +138,7 @@ def webapp_full_url() -> str:
     if not WEBAPP_URL:
         return ""
     sep = "&" if "?" in WEBAPP_URL else "?"
-    return f"{WEBAPP_URL}{sep}v=127"
+    return f"{WEBAPP_URL}{sep}v=128"
 
 
 def price_bundle(price_rub: int, price_cny: float = 0):
@@ -171,7 +171,7 @@ MARGIELA_RE = r"margiela|\bgats?\b|german army|маржел|марджел"
 def sale_eur(category: str, name: str, cny: float) -> float:
     n = (name or "").lower()
     k, floor = 1.35, 0
-    if category == "Обувь":
+    if category in ("Обувь", "Шлёпанцы"):
         if re.search(BOOT_RE, n):
             weight = SHOE_WEIGHT_BOOT
         elif re.search(RUN_RE, n):
@@ -198,11 +198,23 @@ def sale_eur(category: str, name: str, cny: float) -> float:
     return round(price, 2)
 
 
+RETAIL_FACTOR = 1.12
+
+
 def product_bundle(p):
+    # Apply once at the catalog/checkout boundary. Stored orders keep their totals.
+    prices = base_product_bundle(p)
+    for field in ("price", "price_mdl", "price_usd", "price_eur"):
+        value = prices[field] * RETAIL_FACTOR
+        prices[field] = round(value) if field == "price" else round(value, 2)
+    return prices
+
+
+def base_product_bundle(p):
     if eur := p.get("fixed_eur"):
         cny = eur / FX["EUR"]
         return {"price": int(round(cny * FX["RUB"])), "price_mdl": round(cny * FX["MDL"]),
-                "price_usd": round(cny * FX["USD"], 2), "price_eur": round(eur, 2)}
+                "price_usd": round(cny * FX["USD"], 2), "price_eur": eur}
     if p["source"] != "yupoo":
         return price_bundle(p["price"], p["price_cny"] or 0)
     eur = sale_eur(p["category"], p["name"], float(p["price_cny"] or YUPOO_FIXED_CNY))
@@ -236,7 +248,7 @@ def yupoo_link(album_id, photo_url):
 
 
 def get_size_type(category: str) -> str:
-    if category == "Обувь":
+    if category in ("Обувь", "Шлёпанцы"):
         return "Обувь (EU 36–46)"
     if category == "Аксессуары":
         return "Универсальный (One Size)"
@@ -404,7 +416,9 @@ CARD_TYPES = [
     ("Аксессуары", "Watch", "Часы", r"watch(?:es)?|часы"),
 ]
 CARD_PATTERN = re.compile(r"\b(?:" + "|".join(f"({p})" for _, _, _, p in CARD_TYPES) + r")\b", re.I)
-CARD_DEFAULT = {"Обувь": ("Footwear", "Обувь"), "Верхняя одежда": ("Tops", "Верхняя одежда"),
+CARD_DEFAULT = {"Шлёпанцы": ("Slides", "Шлёпанцы"), "Футболки": ("T-Shirt", "Футболка"),
+                "Кофты": ("Sweatshirt", "Кофта"),
+                "Обувь": ("Footwear", "Обувь"), "Верхняя одежда": ("Tops", "Верхняя одежда"),
                 "Нижняя одежда": ("Bottoms", "Нижняя одежда"), "Аксессуары": ("Accessories", "Аксессуары")}
 
 
@@ -885,7 +899,7 @@ def merge_title(category: str, name: str, description: str = ""):
 
 def normalize_sizes(category: str, sizes: str) -> str:
     """Чинит размеры обуви: «35,47» — это диапазон, «Универсальный» — ошибка импорта."""
-    if category != "Обувь":
+    if category not in ("Обувь", "Шлёпанцы"):
         return sizes
     parts = [x.strip() for x in (sizes or "").split(",") if x.strip()]
     nums = [int(x) for x in parts if x.isdigit()]
@@ -1413,7 +1427,7 @@ async def init_db():
             "Штаны": "Нижняя одежда", "Джинсы": "Нижняя одежда", "Носки": "Нижняя одежда",
         }
         for r in rows:
-            if r["category_manual"]:
+            if r["category_manual"] or r["category"] in SPECIAL_SECTIONS:
                 continue
             new_cat = guess_category(r["name"])
             # Для старых записей используем прежнюю подкатегорию как подсказку,
@@ -2429,7 +2443,7 @@ async def cb_admin_add(call: types.CallbackQuery, state: FSMContext):
         return
     await state.set_state(AddProduct.details)
     await call.answer()
-    await call.message.answer("Отправьте: <code>Категория | Название (English) | Описание | Цена MDL | Размеры | Цвета</code>\nИли кинь ссылку на альбом / категорию Yupoo.")
+    await call.message.answer("Отправьте: <code>Категория | Название (English) | Описание | Базовая цена MDL (до +12%) | Размеры | Цвета</code>\nИли кинь ссылку на альбом / категорию Yupoo.")
 
 
 @dp.message_handler(state=AddProduct.details)
@@ -2852,6 +2866,10 @@ def match_album(aid, photos, linked, index):
     return pairs
 
 
+class SupplierUnavailable(Exception):
+    pass
+
+
 class SupplierFrozen(Exception):
     """An explicit freeze notice, never inferred from an HTTP status."""
 
@@ -2892,7 +2910,7 @@ async def supplier_probe(sub, session, aid=None):
             report.append(f"{sample} • найдено фото: {len(result[1])}")
         else:
             report.append(f"{sample} • {reason}")
-            if reason in ("HTTP 429", "HTTP 403", "Проверка доступа"):
+            if reason in ("HTTP 429", "HTTP 403", "HTTP 567", "Проверка доступа"):
                 break
     return "\n".join(report)
 
@@ -2920,6 +2938,9 @@ async def add_album_photos(url: str, message: types.Message, sub: str):
                     await message.reply(f"{sub} • главная: {reason}. Обход не запущен. Проверь /check https://{sub}.x.yupoo.com")
                     return
                 await sync_existing(url, message, sub, session)
+            except SupplierUnavailable as exc:
+                await message.reply(f"⏸ {sub} • {exc}. Обход остановлен. Уже записанные фото сохранены. "
+                                    f"Проверка: /check https://{sub}.x.yupoo.com")
             except SupplierFrozen:
                 await message.reply(f"⏸ Yupoo сообщает о заморозке {sub}. Обход остановлен. "
                                     f"Сохранённые фото остаются в базе. Проверка: /check https://{sub}.x.yupoo.com")
@@ -2949,7 +2970,7 @@ async def sync_page(url, listing=False, session=None):
                             raise SupplierFrozen()
                         if status == 200 and issue == "guide":
                             return None, "Инструкция вместо товара"
-                    if status in (401, 403, 404, 410):
+                    if status in (401, 403, 404, 410, 567):
                         return None, f"HTTP {status}"
                     reason = f"HTTP {status}"
                     if status == 429:
@@ -3007,6 +3028,18 @@ async def sync_workers(items, action, count=4):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def missing_gallery_photos(candidates, seen, count):
+    fresh = []
+    for url in candidates:
+        if count + len(fresh) >= MAX_PHOTOS_PER_COLOR:
+            break
+        key = photo_key(url)
+        if key and key not in seen:
+            seen.add(key)
+            fresh.append(url)
+    return fresh
+
+
 def full_gallery(row):
     try:
         groups = photo_groups(row)
@@ -3018,10 +3051,18 @@ def full_gallery(row):
 
 
 async def sync_existing(url, message, sub, session=None):
+    failures = 0
+
     async def fetch(url, listing=False):
-        if session is None:
-            return await sync_page(url, listing)
-        return await sync_page(url, listing, session)
+        nonlocal failures
+        result, reason = await sync_page(url, listing, session)
+        if reason in ("HTTP 567", "HTTP 429", "Проверка доступа"):
+            raise SupplierUnavailable(reason)
+        transient = reason.startswith(("HTTP 5", "HTTP 403", "HTTP 401", "Client", "Server", "Timeout", "Connection"))
+        failures = failures + 1 if transient else 0
+        if failures >= 5:
+            raise SupplierUnavailable(f"5 ошибок доступа подряд, последняя — {reason}")
+        return result, reason
 
     from collections import Counter
     import shutil
@@ -3053,6 +3094,8 @@ async def sync_existing(url, message, sub, session=None):
     page_reasons = Counter()
     page = 1
     from_db = repair and not single and urlparse(url).path.rstrip("/") == "/albums"
+    root_sync = not single and urlparse(url).path.rstrip("/") == "/albums" and "?" not in url
+    photo_only = root_sync and not (repair or preview or (message.text or "").startswith("/brands"))
     live, covers, routes = set(), {}, {}
     if from_db:
         url = f"https://{sub}.x.yupoo.com/albums/"
@@ -3077,9 +3120,9 @@ async def sync_existing(url, message, sub, session=None):
                 raise ValueError("empty or blocked page")
             albums = extract_category_albums(html)
             new = {a["album_id"] for a in albums} - live
-            if from_db:
+            if from_db or photo_only:
                 record_page(html, albums)
-        except SupplierFrozen:
+        except (SupplierFrozen, SupplierUnavailable):
             raise
         except Exception as exc:
             page_reasons[reason or type(exc).__name__] += 1
@@ -3112,7 +3155,7 @@ async def sync_existing(url, message, sub, session=None):
             urls = [u for arr in photo_groups(r).values() for u in arr]
         except Exception:
             urls = []
-        if m and (from_db or (page_errors and urlparse(url).path.rstrip("/") == "/albums")):
+        if m and (from_db or photo_only or (root_sync and page_errors)):
             if r["active"] and any((u or "").lower().startswith("https://photo.yupoo.com/" + sub.lower() + "/")
                                    for u in urls + [r["photo_url"]]):
                 ids.add(m[1])
@@ -3129,10 +3172,21 @@ async def sync_existing(url, message, sub, session=None):
     del rows
     if from_db and not ids:
         return await message.reply(f"Нет прямых привязок к {sub}. Запусти /brands https://{sub}.x.yupoo.com")
+    if photo_only:
+        known = ids.intersection(linked)
+        by_cover = {aid for key in covers.keys() & index.keys() for aid in covers[key]}
+        ids = known | by_cover
+        if not ids:
+            return await message.reply(f"У {sub} нет совпадений по ID или обложке. "
+                                       f"Для полной сверки по фото: /brands {url}")
+        await message.reply(f"По ID: {len(known)}. Дополнительно по обложке: {len(by_cover - known)}. "
+                            f"Полная сверка остальных альбомов: /brands {url}")
     total_ids = len(ids)
-    full = {aid for aid in ids if all(full_gallery(row) for row in linked[aid])} if from_db else set()
+    full = set()
+    if from_db or photo_only:
+        full = {aid for aid in ids & linked.keys() if all(full_gallery(row) for row in linked[aid])}
     ids.difference_update(full)
-    if from_db:
+    if from_db or full:
         await message.reply(f"В базе {total_ids}. Уже по 12 фото: {len(full)}. Проверю: {len(ids)}.")
     async def scan_categories():
         if not categories:
@@ -3251,12 +3305,13 @@ async def sync_existing(url, message, sub, session=None):
         try:
             saved = set()
             candidates = set()
-            if from_db:
+            if from_db or (photo_only and aid in linked):
                 for row in linked[aid]:
                     for u in [row["photo_url"]] + [u for arr in photo_groups(row).values() for u in arr]:
                         if u and "photo.yupoo.com/" in u:
                             saved.add(photo_key(u))
-                candidates = set().union(*(covers.get(k, set()) for k in saved)) - {aid}
+                if from_db:
+                    candidates = set().union(*(covers.get(k, set()) for k in saved)) - {aid}
             # Reuse a unique full gallery only if the complete saved sequence is its prefix.
             local = []
             if from_db and len(linked[aid]) == 1 and len(saved) >= 5:
@@ -3295,7 +3350,7 @@ async def sync_existing(url, message, sub, session=None):
                 return "Фото не совпали"
             pairs = match_album(aid, photos, linked, index)
             if not pairs:
-                return "Нет связи" if pairs == [] else "Неоднозначно"
+                return "Нет совпадения с товаром" if pairs == [] else "Неоднозначно"
             if any(not r["active"] for r, _ in pairs):
                 return "Неактивные"
             title = unescape(extract_album_page_info(html, aid, sub, title_only=True)[0]) if html else ""
@@ -3331,8 +3386,7 @@ async def sync_existing(url, message, sub, session=None):
                 extra = []
                 for key, candidates in blocks.items():
                     offered = max(offered, len({photo_key(u) for u in candidates}))
-                    fresh = [u for u in candidates if photo_key(u) not in seen]
-                    fresh = fresh[:max(0, MAX_PHOTOS_PER_COLOR-len(cp[key]))]
+                    fresh = missing_gallery_photos(candidates, seen, len(cp[key]))
                     cp[key].extend(fresh)
                     extra.extend(fresh)
                 cover = r["photo_url"] or next((u for arr in cp.values() for u in arr if u.startswith("http")), None)
@@ -3380,7 +3434,7 @@ async def sync_existing(url, message, sub, session=None):
                 details["metadata"] += 1
                 return photo_status
             return "Будет обновлено" if preview else "Обновлено"
-        except SupplierFrozen:
+        except (SupplierFrozen, SupplierUnavailable):
             raise
         except Exception as exc:
             log.warning("album %s: %s", aid, exc)
@@ -3810,7 +3864,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   <div class="cats" id="catsBar"></div>
   <div class="cats" id="filtersBar"></div>
   <select id="brandFilter" class="input" aria-label="Бренд" style="margin:0 14px 12px;width:calc(100% - 28px)" onchange="visibleCount=30;renderGrid()"></select>
-  <div class="bulk-toolbar" id="bulkToolbar"><b id="bulkCount">Выбрано: 0</b><button class="btn-ghost" onclick="bulkDelete()">Удалить</button><select id="bulkCategory"><option value="">Переместить в категорию…</option><option>Обувь</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select><button class="btn-primary" onclick="bulkMove()">Переместить</button><button class="btn-ghost" onclick="selectAllFound()">Выбрать все найденные</button><input id="mergeName" class="input" placeholder="Общее название"><button class="btn-ghost" onclick="bulkMerge()">Объединить в карточку</button><button class="btn-ghost" onclick="clearBulkSelection()">Отмена</button></div>
+  <div class="bulk-toolbar" id="bulkToolbar"><b id="bulkCount">Выбрано: 0</b><button class="btn-ghost" onclick="bulkDelete()">Удалить</button><select id="bulkCategory"><option value="">Переместить в категорию…</option><option>Обувь</option><option>Шлёпанцы</option><option>Футболки</option><option>Кофты</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select><button class="btn-primary" onclick="bulkMove()">Переместить</button><button class="btn-ghost" onclick="selectAllFound()">Выбрать все найденные</button><input id="mergeName" class="input" placeholder="Общее название"><button class="btn-ghost" onclick="bulkMerge()">Объединить в карточку</button><button class="btn-ghost" onclick="clearBulkSelection()">Отмена</button></div>
   <div class="grid" id="productsGrid"></div>
   <button class="load-more" id="loadMoreBtn" onclick="loadMore()" style="display:none;">Показать ещё</button>
 </div>
@@ -3911,7 +3965,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
     <div id="adminBlock" style="display:none; margin-top:12px; border-top:1px solid var(--border); padding-top:12px;">
       <div class="label">Админ</div>
       <label class="label" for="moveCategorySelect">Переместить в категорию</label>
-      <select id="moveCategorySelect" class="input" style="margin-bottom:10px;"><option>Обувь</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select>
+      <select id="moveCategorySelect" class="input" style="margin-bottom:10px;"><option>Обувь</option><option>Шлёпанцы</option><option>Футболки</option><option>Кофты</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select>
       <button class="btn-ghost" style="width:100%; margin-bottom:10px;" onclick="moveProductCategory()">Переместить товар</button>
       <button class="btn-ghost" style="width:100%; margin-bottom:10px;" onclick="deleteProduct()">Удалить товар</button>
       <label class="label" for="adminName">Название</label>
@@ -3963,7 +4017,7 @@ function priceLine(p) { return `${fmtMdl(p.price_mdl)} · ${fmtUsd(p.price_usd)}
 function getSizeType(p) {
   if (p && p.size_type) return p.size_type;
   const c = p.category || "";
-  if (c === "Обувь") return "Обувь (EU 36–46)";
+  if (c === "Обувь" || c === "Шлёпанцы") return "Обувь (EU 36–46)";
   if (c === "Аксессуары") return "Универсальный (One Size)";
   return "Одежда (S–3XL)";
 }
@@ -4023,7 +4077,7 @@ async function loadCatalog() {
   }
 }
 function renderCats() {
-  const order = ["Обувь", "Верхняя одежда", "Нижняя одежда", "Аксессуары"];
+  const order = ["Обувь", "Шлёпанцы", "Футболки", "Кофты", "Верхняя одежда", "Нижняя одежда", "Аксессуары"];
   const cats = ["Все", ...order.filter(c => products.some(p => p.category === c))];
   document.getElementById("catsBar").innerHTML = cats.map(c => `<button class="cat-pill ${c===activeCat?'active':''}" onclick="setCat('${c}')">${c}</button>`).join("");
 }
@@ -4787,7 +4841,7 @@ def supplier_group(category, name, brand, display, fallback, source="", price=No
     core = re.sub(r"\b(?:colou?r(?:way)?|print|pattern|принт|рисунок)\s*#?\s*\d+\b", " ", core, flags=re.I)
     core = re.sub(r"\b(?:ч[её]рн|бел|син|красн|сер)(?:ый|ая|ое|ие|ий|яя)\b", " ", core, flags=re.I)
     words = " ".join(re.findall(r"[a-zа-яё0-9]+", core.casefold()))
-    if kind and kind[0] == category:
+    if kind and (kind[0] == category or category in SPECIAL_SECTIONS):
         # Ignore supplier print and stock numbers, retain named models and shoe numbers.
         if category != "Обувь":
             words = re.sub(r"\b(?:sku|art|item|no|code|style|id|#)\s*\d+\b", " ", words)
@@ -4797,6 +4851,31 @@ def supplier_group(category, name, brand, display, fallback, source="", price=No
     if name_key(category, words):
         return (category, brand, display, words)
     return (category, brand, display, fallback) if fallback else None
+
+
+SPECIAL_SECTIONS = ("Шлёпанцы", "Футболки", "Кофты")
+SECTION_RULES = [
+    ("Шлёпанцы", re.compile(r"\b(?:slides?|slippers?|flip[- ]?flops?|шл[её]панц\w*|сланц\w*)\b", re.I)),
+    ("Кофты", re.compile(r"\b(?:hoodies?|hooded sweatshirts?|sweatshirts?|crewnecks?|sweaters?|cardigans?|кофт\w*|худи|толстовк\w*|свитшот\w*|свитер\w*|кардиган\w*)\b", re.I)),
+    ("Футболки", re.compile(r"\b(?:t[- ]?shirts?|tees?|футболк\w*)\b", re.I)),
+]
+
+
+def storefront_section(row):
+    category = row["category"]
+    if row["category_manual"] or category in SPECIAL_SECTIONS:
+        return category
+    for label in (row["title"], row["name"], row["supplier_hint"]):
+        if not label:
+            continue
+        if re.search(r"\b(?:long[- ]?sleeves?|лонгслив\w*)\b", label, re.I):
+            return category
+        for section, pattern in SECTION_RULES:
+            if pattern.search(label):
+                return section
+        if card_type(label):
+            break
+    return category
 
 
 def build_catalog(rows):
@@ -4813,7 +4892,7 @@ def build_catalog(rows):
         pb = product_bundle(r)
         cp = cp_check if isinstance(cp_check, dict) else {}
         supplier = r["source"] == "yupoo" and r["album_id"] != "hoodie_main"
-        if supplier and not r["category_manual"]:
+        if supplier and not r["category_manual"] and r["category"] not in SPECIAL_SECTIONS:
             verified_type = card_type(r["title"] or "")
             corrected = verified_type[0] if verified_type else (explicit_category(r["name"]) or explicit_category(r["supplier_hint"] or ""))
             if corrected and corrected != r["category"]:
@@ -4836,19 +4915,20 @@ def build_catalog(rows):
         shoe = shoe_model(name) if supplier and r["category"] == "Обувь" else None
         if shoe and not raw_brand:
             raw_brand = brand_of(shoe)
+        section = storefront_section(r)
         data.append({
             "brand": raw_brand,
             "_manual": r["title"],
             "_key": key,
             "_title": title,
             "id": r["id"],
-            "category": r["category"],
+            "category": section,
             "name": name,
             "description": (f"Model: {name}" if supplier or re.search(CJK_CYR_RE, r["description"] or "")
                             else f"Model: {name}. {r['description'] or ''}".strip()),
             **pb,
-            "sizes": normalize_sizes(r["category"], r["sizes"]),
-            "size_type": get_size_type(r["category"]),
+            "sizes": normalize_sizes(section, r["sizes"]),
+            "size_type": get_size_type(section),
             "colors": r["colors"],
             "color_photos": cp,
             "photo_url": f"/api/img/{r['id']}",
@@ -4870,6 +4950,8 @@ def build_catalog(rows):
         if source := item.pop("_supplier", False):
             item["_key"] = supplier_group(item["category"], item["name"], item["brand"],
                                            item["_display"], item["_key"], source, item["price_mdl"])
+        if item["_key"]:
+            item["_key"] = (item["category"], item["_key"])
     data = group_variants(data)
     total = sum(len(x["ids"]) for x in data)
     photos = {}
@@ -5238,7 +5320,7 @@ async def handle_admin_edit_product(request):
         if name:
             await con.execute("UPDATE products SET title=$1 WHERE id=ANY($2::bigint[])", name, ids)
         if 0 < eur < 100000:
-            await con.execute("UPDATE products SET fixed_eur=$1 WHERE id=ANY($2::bigint[])", eur, ids)
+            await con.execute("UPDATE products SET fixed_eur=$1 WHERE id=ANY($2::bigint[])", eur / RETAIL_FACTOR, ids)
     return web.json_response({"ok": True})
 
 
