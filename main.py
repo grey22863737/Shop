@@ -2121,6 +2121,8 @@ async def sync_page(url, listing=False):
                                 return None, "Проверка доступа"
                             if "album is not exist" in html:
                                 return None, "Альбом недоступен"
+                            if listing == "menu" and "/categories/" in html:
+                                return html, ""
                             if listing:
                                 if re.search(r"/albums/\d+|album__main|pagination|album__empty|暂无相册", html.replace("\\/", "/"), re.I):
                                     return html, ""
@@ -2175,6 +2177,15 @@ async def sync_existing(url, message, sub):
     live, covers, routes = set(), {}, {}
     if from_db:
         url = f"https://{sub}.x.yupoo.com/albums/"
+    categories = set()
+    def record_page(html, albums):
+        categories.update(re.findall(r"/categories/(\d+)", html))
+        for a in albums:
+            if a["cover_url"]:
+                covers.setdefault(photo_key(a["cover_url"]), set()).add(a["album_id"])
+        for aid, suffix in re.findall(r"""href=["'](?:https?://[^/]+)?/albums/(\d+)(/?(?:\?[^"'<>]*)?)["']""", html, re.I):
+            routes[aid] = unescape(suffix)
+
     while not single:
         reason = ""
         try:
@@ -2188,11 +2199,7 @@ async def sync_existing(url, message, sub):
             albums = extract_category_albums(html)
             new = {a["album_id"] for a in albums} - live
             if from_db:
-                for a in albums:
-                    if a["cover_url"]:
-                        covers.setdefault(photo_key(a["cover_url"]), set()).add(a["album_id"])
-                for aid, suffix in re.findall(r"""href=["'](?:https?://[^/]+)?/albums/(\d+)(/?(?:\?[^"'<>]*)?)["']""", html, re.I):
-                    routes[aid] = unescape(suffix)
+                record_page(html, albums)
         except Exception as exc:
             page_reasons[reason or type(exc).__name__] += 1
             page_errors.append(page)
@@ -2215,7 +2222,7 @@ async def sync_existing(url, message, sub):
     async with pool.acquire() as con:
         rows = await con.fetch("""SELECT id, active, description, name, title, album_id, photo_url,
             color_photos, supplier_hint FROM products WHERE source='yupoo' OR album_id LIKE 'yupoo_album:%'""")
-    linked, index = {}, {}
+    linked, index, galleries = {}, {}, {}
     for r in rows:
         m = re.fullmatch(r"yupoo_album:(\d+)(?::\d+)?", r["album_id"] or "")
         if m:
@@ -2229,6 +2236,11 @@ async def sync_existing(url, message, sub):
                                    for u in urls + [r["photo_url"]]):
                 ids.add(m[1])
         if from_db:
+            if (m and r["active"] and len(urls) >= MAX_PHOTOS_PER_COLOR
+                    and len(photo_groups(r)) == 1 and m[1] in ids
+                    and r["album_id"] == "yupoo_album:" + m[1]
+                    and all(u.startswith("https://photo.yupoo.com/") for u in urls)):
+                galleries.setdefault(photo_key(urls[0]), []).append((m[1], urls))
             continue
         for u in set(urls + [r["photo_url"]]):
             if u and "photo.yupoo.com/" in u:
@@ -2236,6 +2248,31 @@ async def sync_existing(url, message, sub):
     del rows
     if from_db and not ids:
         return await message.reply(f"Нет прямых привязок к {sub}. Запусти /brands https://{sub}.x.yupoo.com")
+    if from_db and len(ids - live) > 0:
+        if not categories:
+            menu, _ = await sync_page(f"https://{sub}.x.yupoo.com/categories", listing="menu")
+            if menu:
+                categories.update(re.findall(r"/categories/(\d+)", menu))
+        if categories:
+            await message.reply(f"В общем списке {len(live)} альбомов. Сверяю категории: {len(categories)}.")
+        for cat in sorted(categories):
+            seen_cat = set()
+            for number in range(1, 301):
+                link = f"https://{sub}.x.yupoo.com/categories/{cat}?page={number}"
+                body, reason = await sync_page(link, True)
+                if not body:
+                    page_reasons["Категории " + reason] += 1
+                    break
+                albums = extract_category_albums(body)
+                fresh = {a["album_id"] for a in albums} - seen_cat
+                if not fresh:
+                    break
+                seen_cat.update(fresh)
+                live.update(fresh)
+                record_page(body, albums)
+                if not re.search(rf"[?&;]page={number+1}(?!\d)", body):
+                    break
+        await message.reply(f"Список собран. Прямых совпадений: {len(ids & live)} из {len(ids)}. Проверяю фото.")
     stats, details = Counter(), Counter()
     problems = []
 
@@ -2264,15 +2301,30 @@ async def sync_existing(url, message, sub):
                         if u and "photo.yupoo.com/" in u:
                             saved.add(photo_key(u))
                 candidates = set().union(*(covers.get(k, set()) for k in saved)) - {aid}
-            result, reason = await fetch_current(aid)
+            # Reuse a unique full gallery only if the complete saved sequence is its prefix.
+            local = []
+            if from_db and len(linked[aid]) == 1 and len(saved) >= 5:
+                original = linked[aid][0]
+                groups = photo_groups(original)
+                if len(groups) == 1 and original["album_id"] == "yupoo_album:" + aid:
+                    keys = [photo_key(u) for u in next(iter(groups.values()))]
+                    if keys and len(keys) < MAX_PHOTOS_PER_COLOR and set(keys) == saved:
+                        local = [arr for other, arr in galleries.get(keys[0], [])
+                                 if other != aid and list(map(photo_key, arr[:len(keys)])) == keys]
+            if len(local) == 1:
+                result, reason = ("", list({photo_key(u): u for u in local[0]}.values())), ""
+                details["local"] += 1
+            else:
+                result, reason = await fetch_current(aid)
             if not result and reason in ("HTTP 404", "Альбом недоступен") and len(candidates) == 1:
                 replacement = next(iter(candidates))
-                if replacement in linked:
-                    return "Новый альбом уже привязан"
+                # Only read the replacement gallery. Never move its ID or overwrite its owner.
+                if any(r["album_id"] != "yupoo_album:" + replacement for r in linked.get(replacement, [])):
+                    return "Альбом разделён на товары"
                 result, reason = await fetch_current(replacement)
                 if result:
                     matches = saved.intersection(map(photo_key, result[1]))
-                    if len(matches) < 2 or matches != saved:
+                    if len(matches) < 2 or matches != saved or len(linked[aid]) != 1:
                         return "Не подтверждена замена"
                     details["recovered"] += 1
             if not result:
@@ -2285,7 +2337,7 @@ async def sync_existing(url, message, sub):
                 return "Нет связи" if pairs == [] else "Неоднозначно"
             if any(not r["active"] for r, _ in pairs):
                 return "Неактивные"
-            title = unescape(extract_album_page_info(html, aid, sub)[0])
+            title = unescape(extract_album_page_info(html, aid, sub)[0]) if html else ""
             changes = []
             for r, own in pairs:
                 cp = photo_groups(r)
@@ -2361,7 +2413,7 @@ async def sync_existing(url, message, sub):
         status = await process(aid)
         stats[status] += 1
         done = sum(stats.values())
-        if done % 2000 == 0 and done < len(ids):
+        if done % 250 == 0 and done < len(ids):
             try:
                 await message.reply(f"Проверено {done} из {len(ids)}. Новых фото: {details['photos']}")
             except Exception:
@@ -2370,19 +2422,15 @@ async def sync_existing(url, message, sub):
             problems.append(f"{status}\thttps://{sub}.x.yupoo.com/albums/{aid}")
     try:
         if from_db:
-            # Check live IDs first. Stop a long series of missing links.
-            pending = sorted(ids, key=lambda a: (a not in live, -int(a)))
-            misses = 0
-            for start in range(0, len(pending), 16):
-                before = stats["HTTP 404"]
-                batch = pending[start:start+16]
-                await run_album_batches(batch, handle)
-                misses = misses + len(batch) if stats["HTTP 404"] - before == len(batch) else 0
-                if misses >= 64 and start + len(batch) < len(pending):
-                    remaining = pending[start+len(batch):]
-                    stats["Отложено после серии 404"] = len(remaining)
-                    problems.extend(f"Отложено\thttps://{sub}.x.yupoo.com/albums/{a}" for a in remaining)
-                    break
+            # Missing albums are independent. A series of 404s must not discard the rest.
+            def priority(aid):
+                if aid in live:
+                    return 0
+                if any(photo_key(row["photo_url"]) in covers for row in linked[aid]):
+                    return 1
+                return 2
+            pending = sorted(ids, key=lambda a: (priority(a), -int(a)))
+            await run_album_batches(pending, handle)
         else:
             await run_album_batches(sorted(ids, key=lambda a: a not in linked), handle)
     finally:
@@ -2390,8 +2438,9 @@ async def sync_existing(url, message, sub):
             async with catalog_lock:
                 catalog_cache["time"] = float("-inf")
                 refresh_catalog()
-    report = ["Предпросмотр" if preview else ("Проверка приостановлена" if stats["Отложено после серии 404"] else "Проверка завершена"), f"Альбомов к проверке: {len(ids)}"]
+    report = ["Предпросмотр" if preview else "Проверка завершена", f"Альбомов к проверке: {len(ids)}"]
     if from_db:
+        report.append(f"Совпадений в базе: {details['local']}")
         report.append(f"В списке поставщика: {len(live)}. Найдено по фото: {details['recovered']}")
     report.extend(f"{k}: {v}" for k,v in stats.items())
     report.extend([f"Карточек с новыми фото: {details['cards']}", f"Новых фото: {details['photos']}",
