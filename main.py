@@ -331,7 +331,7 @@ SIZE_RANGE_RE = r"(?<![\d.])(?:3[5-9]|4[0-2])(?:\.5)?\s*[-–—~]\s*4[0-8](?:\.
 # Keep supplier names intact for variant matching, search and order records.
 from functools import lru_cache
 
-# Only explicit supplier spellings. Short ambiguous initials are left for OCR.
+# Long masked spellings can be normalized in both supplied titles and OCR text.
 ALIASES = {
     "chromehearts": "Chrome Hearts", "chromeheart": "Chrome Hearts",
     "chromhearts": "Chrome Hearts", "chom": "Chrome Hearts", "chrom": "Chrome Hearts",
@@ -355,6 +355,7 @@ CARD_BRAND = re.compile(
     r"asics|reebok|puma|salomon|vans|converse|balenciaga|gucci|dior|prada|louis vuitton|"
     r"maison margiela|rick owens|burberry|moncler|stone island|the north face|stussy|"
     r"ralph lauren|chrome hearts|off[- ]?white|суприм|офф?[- ]?(?:в|у)?айт|найк|адидас|стусси|баленсиага|essential[s]?|fear of god|vetements|corteiz|trapstar|represent|palm angels|gallery dept|patagonia|diesel|kenzo|hellstar|sp5der|jacquemus|miu miu|loro piana|canada goose|under armour|saint laurent|vlone|eric emanuel|denim tears|broken planet|cp company|a bathing ape|bape|carhartt|celine|fendi|ugg|yeezy|"
+    r"comme des gar[cç]ons|calvin klein|tommy hilfiger|dolce (?:&|and) gabbana|"
     r"arcteryx|arc'teryx|amiri|lacoste|givenchy|versace|balmain|chanel|loewe|hermes)\b", re.I)
 CARD_TYPES = [
     ("Обувь", "Boots", "Ботинки", r"boots?|ботинки|сапоги"),
@@ -399,7 +400,77 @@ def brand_of(raw):
     if word.startswith(("off", "оф")):
         return "Off-White"
     return {"найк":"Nike", "адидас":"Adidas", "стусси":"Stussy", "баленсиага":"Balenciaga",
+            "fear of god":"Fear of God", "comme des garcons":"Comme des Garçons",
+            "comme des garçons":"Comme des Garçons", "dolce and gabbana":"Dolce & Gabbana",
             "ugg":"UGG", "bape":"BAPE", "cp company":"C.P. Company"}.get(word, word.title())
+
+
+# Only use initialisms in supplier product labels, never in OCR or free-form notes.
+BRAND_CODES = {
+    "CH": "Chrome Hearts", "LV": "Louis Vuitton", "NB": "New Balance",
+    "OW": "Off-White", "TNF": "The North Face", "RL": "Ralph Lauren",
+    "SI": "Stone Island", "FOG": "Fear of God", "YSL": "Saint Laurent",
+    "CDG": "Comme des Garçons", "CK": "Calvin Klein", "TH": "Tommy Hilfiger",
+    "DG": "Dolce & Gabbana", "PA": "Palm Angels", "AJ": "Air Jordan",
+}
+BRAND_CODE_RE = re.compile(
+    r"(?<![^\W_])(?:" + "|".join(r"[.*_ -]?".join(code) for code in BRAND_CODES)
+    + r")(?![^\W_])")
+BRAND_CODE_SEP = re.compile(r"[.*_ -]")
+
+
+@lru_cache(maxsize=16384)
+def expand_supplier_code(value):
+    """Require one unambiguous uppercase code in a product-name position."""
+    if not value or not re.search(r"[A-Z]", value):
+        return value
+    matches = list(BRAND_CODE_RE.finditer(value))
+    if len(matches) != 1:
+        return value
+    match = matches[0]
+    before, after = value[:match.start()], value[match.end():]
+    if re.match(r"[-_]\d", after) or re.search(r"\d[-_]$", before):
+        return value  # e.g. TH-1234 may be a stock code
+    if re.search(r"\b(?:batch|sku|size|code|id|art)\s*[:#-]?\s*$", before, re.I):
+        return value
+    if re.match(r"^\s*(?:batch|factory|version|size|sku|code)\b", after, re.I):
+        return value
+    if re.search(r"[a-zA-Z]", before) and not card_type(value) and not before.endswith(("[","(","【")):
+        return value
+    brand = BRAND_CODES[BRAND_CODE_SEP.sub("", match[0])]
+    return " ".join((before.rstrip("._- "), brand, after.lstrip("._- "))).strip()
+
+
+def supplier_labels(row):
+    name = canonical_label(row["name"])
+    hint = canonical_label(row["supplier_hint"])
+    desc = row["description"] or ""
+    if (row["source"] != "yupoo" or row["title"] or row["album_id"] == "hoodie_main"
+            or brand_of(name) or brand_of(hint) or brand_of(desc)):
+        return name, hint, desc
+    expanded = expand_supplier_code(name)
+    expanded_hint = expand_supplier_code(hint)
+    field = re.search(r"(?im)^\s*(?:brand|model|бренд|модель)\s*:\s*([^\n|;]+)", desc)
+    labelled = expand_supplier_code(field[1]) if field else ""
+    candidates = {brand_of(v) for v in (expanded, expanded_hint, labelled)} - {""}
+    if len(candidates) != 1:
+        return name, hint, desc
+    if labelled and not brand_of(expanded_hint):
+        expanded_hint = " ".join((expanded_hint, labelled)).strip()
+    return expanded, expanded_hint, desc
+
+
+def order_item_name(row):
+    if row["title"]:
+        return row["title"]
+    name = public_name(row["name"])
+    if row["source"] == "yupoo":
+        source, hint, desc = supplier_labels(row)
+        name = model_name(source)
+        brand = brand_of(hint) or brand_of(desc)
+        if brand and not brand_of(name):
+            name = f"{brand} {name}"
+    return english_name(name, row["category"], row["id"])
 
 
 def card_name(raw, category):
@@ -845,7 +916,7 @@ def parse_price_sizes_cat(title: str, aid: str = ""):
     clean_name = public_name(clean_yupoo_title(title))
     latin_name = re.sub(r"[^A-Za-z0-9\s\-_/&+()\[\].,:#]+", " ", clean_name)
     latin_name = re.sub(r"\s+", " ", latin_name).strip()
-    if len(latin_name) < 3:
+    if len(latin_name) < 3 and latin_name not in BRAND_CODES:
         latin_name = english_fallback_name(cat, aid or str(abs(hash(title or "item")) % 10000))
     return price_cny, sizes, cat, latin_name[:120]
 
@@ -1599,9 +1670,9 @@ def vision_suggestion(row, results):
     from collections import Counter
     if not results:
         return "", "Фото недоступны", False
-    old = canonical_label(row["name"] or "")
-    brand_before = brand_of(old) or brand_of(row["supplier_hint"]) or brand_of(row["description"])
-    kind_before = card_type(old) or card_type(row["supplier_hint"] or "")
+    old, hint, desc = supplier_labels(row)
+    brand_before = brand_of(old) or brand_of(hint) or brand_of(desc)
+    kind_before = card_type(old) or card_type(hint)
     # Similarities are ranking signals, not calibrated probabilities.
     written, logos = Counter(), Counter()
     kind, types_seen = vision_kind(results)
@@ -1875,6 +1946,40 @@ async def vision_batch(message, limit, target, retry=False, deep=False):
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
+
+
+@dp.message_handler(commands=["names"], state="*")
+async def inspect_names(message: types.Message):
+    if message.chat.type != "private" or not is_admin(message.from_user):
+        return
+    match = re.fullmatch(r"(\d{1,18})(?:\s*[-–]\s*(\d{1,18}))?", (message.get_args() or "").strip())
+    if not match or not 0 <= int(match[2] or match[1]) - int(match[1]) < 5:
+        return await message.answer("Укажи один номер или до пяти подряд, например /names 100-104")
+    lo, hi = int(match[1]), int(match[2] or match[1])
+    async with pool.acquire() as con:
+        hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
+        rows = await con.fetch(f"""SELECT id,category_manual,category,name,description,price,price_cny,
+            sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,{hint}
+            FROM products WHERE active=1 AND id BETWEEN $1 AND $2 ORDER BY id""",lo,hi)
+    # Use the same variant grouping and display logic as the storefront, without refreshing the cache.
+    bodies = build_catalog(rows)
+    items = json.loads(gzip.decompress(bodies[False]))["items"]
+    by_id = {pid: item for item in items for pid in item["ids"]}
+    lines = ["Сохранённое название → витрина. Без загрузки фото."]
+    for row in rows:
+        item = by_id.get(row["id"])
+        name = public_name(row["name"])[:95]
+        if row["supplier_hint"]:
+            name += " · " + row["supplier_hint"][:55]
+        result = item["name"][:95] if item else "Нет фото для витрины"
+        if item and not item["brand"]:
+            result += " (бренд не найден)"
+        if row["title"]:
+            result += " (задано вручную)"
+        lines.append(f"№{row['id']}  {escape(name)} → {escape(result)}")
+    if not rows:
+        lines.append("Нет активных товаров с такими номерами.")
+    await message.answer("\n\n".join(lines), disable_web_page_preview=True)
 
 
 @dp.message_handler(commands=["vision","review","vision_apply"], state="*")
@@ -3097,6 +3202,11 @@ async def sync_existing(url, message, sub, session=None):
                 raw = r["name"] or ""
                 source = title if len(pairs) == 1 else ""
                 brand = brand_of(raw) or brand_of(source) or brand_of(old)
+                if not brand:
+                    codes = {brand_of(expand_supplier_code(canonical_label(v))) for v in (raw,source,old)}
+                    codes.discard("")
+                    if len(codes) == 1:
+                        brand = codes.pop()
                 if ocr and not brand and not r["title"]:
                     brand = await read_brand(own)
                 kind = card_type(raw) or card_type(source) or card_type(old)
@@ -3806,8 +3916,14 @@ function fuzzyTokenMatch(token, words) {
   if (token.length < 4) return false;
   return words.some(w => Math.abs(w.length-token.length)<=2 && editDistance(token,w)<=1);
 }
+const brandCodes = new Map(Object.entries(__BRAND_CODES__));
+function normalizeQuery(value) {
+  const text = (value || "").trim().replace(/^[a-z]{2,3}(?=\s|$)/i, code =>
+    brandCodes.get(code.toUpperCase()) || code);
+  return normalizeSearch(text);
+}
 let searchTimer;
-function onSearch(val) { clearTimeout(searchTimer); searchTimer = setTimeout(() => { searchQuery = normalizeSearch(val); visibleCount = 30; renderGrid(); }, 400); }
+function onSearch(val) { clearTimeout(searchTimer); searchTimer = setTimeout(() => { searchQuery = normalizeQuery(val); visibleCount = 30; renderGrid(); }, 400); }
 function renderGrid(append = false) {
   const grid = document.getElementById("productsGrid");
   let list = activeCat === "Все" ? products : products.filter(p => p.category === activeCat);
@@ -4267,6 +4383,7 @@ loadCatalog().catch(err => {
 async def handle_index(request):
     html = (
         MINI_APP_HTML
+        .replace("__BRAND_CODES__", json.dumps(BRAND_CODES))
         .replace("__REVIEWS_URL__", REVIEWS_URL)
         .replace("__SUPPORT_URL__", SUPPORT_URL)
         .replace("__CONTACTS_URL__", CONTACTS_URL)
@@ -4562,7 +4679,8 @@ def build_catalog(rows):
             corrected = verified_type[0] if verified_type else (explicit_category(r["name"]) or explicit_category(r["supplier_hint"] or ""))
             if corrected and corrected != r["category"]:
                 r = dict(r, category=corrected)
-        name = model_name(canonical_label(r["name"])) if supplier else public_name(r["name"])
+        source_name, hint, desc = supplier_labels(r) if supplier else (r["name"],r["supplier_hint"],r["description"])
+        name = model_name(source_name) if supplier else public_name(r["name"])
         name = english_name(name, r["category"], r["id"])
         title = merge_title(r["category"], f"{r['name']} {name}", r["description"] or "")
         if title:
@@ -4575,7 +4693,7 @@ def build_catalog(rows):
             title, key = r["title"], (r["category"], "title", r["title"].lower())
             if supplier and r["category"] == "Обувь" and not shoe_model(title) and " / " in title:
                 key = ("unidentified-shoe", r["id"])
-        raw_brand = brand_of(r["title"]) or brand_of(r["name"]) or brand_of(r["supplier_hint"]) or brand_of(r["description"])
+        raw_brand = brand_of(r["title"]) or brand_of(source_name) or brand_of(hint) or brand_of(desc)
         shoe = shoe_model(name) if supplier and r["category"] == "Обувь" else None
         if shoe and not raw_brand:
             raw_brand = brand_of(shoe)
@@ -4597,8 +4715,8 @@ def build_catalog(rows):
             "photo_url": f"/api/img/{r['id']}",
         })
         if supplier and not r["title"]:
-            raw = " ".join([r["name"] or "", r["supplier_hint"] or "", r["description"] or ""])
-            display = card_name(canonical_label(raw), r["category"])
+            raw = " ".join([source_name, hint, desc])
+            display = card_name(raw, r["category"])
             if shoe:
                 display = shoe + " / " + (card_type(raw) or ("", "", "Кроссовки"))[2]
                 if raw_brand and raw_brand.lower() not in shoe.lower():
@@ -4965,13 +5083,14 @@ async def handle_checkout_api(request):
     valid_items, total = [], 0
     async with pool.acquire() as con:
         await con.execute("INSERT INTO users(user_id,username,first_name) VALUES($1,$2,$3) ON CONFLICT(user_id) DO UPDATE SET username=EXCLUDED.username, first_name=EXCLUDED.first_name", uid, data.get("username") or "", data.get("first_name") or "")
+        hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
         for it in data.get("items") or []:
             pid = int(it.get("product_id") or 0)
             size, color = (re.sub(r"[<>\"'`&]", "", str(it.get(k, ""))).strip()[:30] for k in ("size", "color"))
-            p = await con.fetchrow("SELECT id,category,name,price,price_cny,source,album_id,photo_url,title,fixed_eur FROM products WHERE id=$1 AND active=1", pid)
+            p = await con.fetchrow(f"SELECT id,category,name,description,price,price_cny,source,album_id,photo_url,title,fixed_eur,{hint} FROM products WHERE id=$1 AND active=1", pid)
             if p and size and color:
                 pb = product_bundle(p)
-                valid_items.append({"product_id":p["id"],"name":p["title"] or english_name(model_name(p["name"]) if p["source"] == "yupoo" else public_name(p["name"]), p["category"], p["id"]),"price":pb["price"],"price_mdl":pb["price_mdl"],"price_usd":pb["price_usd"],"price_eur":pb["price_eur"],"size":size,"color":color,"link":product_link(p["id"], color),"yupoo":yupoo_link(p["album_id"], p["photo_url"])})
+                valid_items.append({"product_id":p["id"],"name":order_item_name(p),"price":pb["price"],"price_mdl":pb["price_mdl"],"price_usd":pb["price_usd"],"price_eur":pb["price_eur"],"size":size,"color":color,"link":product_link(p["id"], color),"yupoo":yupoo_link(p["album_id"], p["photo_url"])})
                 total += pb["price"]
     if not valid_items:
         return web.json_response({"ok": False, "error": "Пустая корзина"}, status=400)
