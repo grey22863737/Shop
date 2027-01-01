@@ -350,7 +350,24 @@ def canonical_label(value):
     return MASKED.sub(lambda m: ALIASES[re.sub(r"[\s.*_/-]", "", m[0].lower())], value or "")
 
 
+# Preserve the spelling used by the brand filter, including unusual capitalisation.
+EXTRA_BRANDS = {b.casefold(): b for b in (
+    "On Running", "Acne Studios", "Alexander Wang", "AMI Paris", "Arte Antwerp",
+    "Beams", "Bottega Veneta", "Brain Dead", "Brunello Cucinelli", "Casablanca",
+    "Coach", "Columbia", "Dsquared2", "Emporio Armani", "Golden Goose", "Hugo Boss",
+    "Human Made", "Kith", "Levi's", "Lululemon", "Maison Kitsuné", "Mammut",
+    "Martine Rose", "Max Mara", "Montbell", "Moose Knuckles", "New Era", "NOCTA",
+    "Oakley", "Palace", "Pandora", "Sacai", "Salvatore Ferragamo", "Vivienne Westwood",
+    "Yohji Yamamoto", "Birkenstock", "Billionaire Boys Club", "Anti Social Social Club",
+    "And Wander", "Our Legacy", "Fear of God", "Dr. Martens", "Arc'teryx",
+    "Maison Margiela", "Comme des Garçons", "Hoka", "Timberland", "Crocs", "MCM",
+    "Barbour", "Bvlgari", "Cartier", "Dickies", "Evisu", "Fred Perry", "Fjallraven",
+    "Guess", "Helly Hansen", "Kapital", "Longchamp", "Moschino", "Michael Kors",
+    "Montblanc", "Nautica", "Needles", "Neighborhood", "Patta", "Saint Michael",
+    "Thrasher", "Tory Burch", "A Bathing Ape", "Sp5der",
+)}
 CARD_BRAND = re.compile(
+    r"\b(?:" + "|".join(re.escape(b) for b in EXTRA_BRANDS) + r")\b|"
     r"\b(?:supreme|s[.*_-]?p[.*_-]?e|tom ford|nike|adidas|new balance|air jordan|jordan|"
     r"asics|reebok|puma|salomon|vans|converse|balenciaga|gucci|dior|prada|louis vuitton|"
     r"maison margiela|rick owens|burberry|moncler|stone island|the north face|stussy|"
@@ -377,6 +394,13 @@ CARD_TYPES = [
     ("Аксессуары", "Bag", "Сумка", r"bags?|сумка"),
     ("Аксессуары", "Cap", "Кепка", r"caps?|кепка"),
     ("Аксессуары", "Belt", "Ремень", r"belts?|ремень"),
+    ("Аксессуары", "Bracelet", "Браслет", r"bracelets?|браслет"),
+    ("Аксессуары", "Necklace", "Ожерелье", r"necklaces?|ожерелье"),
+    ("Аксессуары", "Ring", "Кольцо", r"rings?|кольцо"),
+    ("Аксессуары", "Earrings", "Серьги", r"earrings?|серьги"),
+    ("Аксессуары", "Wallet", "Кошелёк", r"wallets?|кошел[её]к"),
+    ("Аксессуары", "Sunglasses", "Солнцезащитные очки", r"sunglasses|солнцезащитные очки"),
+    ("Аксессуары", "Jewelry", "Украшения", r"jewel(?:lery|ry)|украшения"),
     ("Аксессуары", "Watch", "Часы", r"watch(?:es)?|часы"),
 ]
 CARD_PATTERN = re.compile(r"\b(?:" + "|".join(f"({p})" for _, _, _, p in CARD_TYPES) + r")\b", re.I)
@@ -395,6 +419,8 @@ def brand_of(raw):
     if not match:
         return ""
     word = match.group().lower()
+    if word in EXTRA_BRANDS:
+        return EXTRA_BRANDS[word]
     if word == "суприм" or re.fullmatch(r"s[.*_-]?p[.*_-]?e", word):
         return "Supreme"
     if word.startswith(("off", "оф")):
@@ -450,10 +476,28 @@ SUPPLIER_MASKS = {
     "P M A G S": "Palm Angels", "D N MT RS": "Denim Tears",
     "M IS N M R IE A": "Maison Margiela", "L C ST": "Lacoste",
     "G C I": "Gucci", "O W TE": "Off-White",
+    "A DI AS": "Adidas", "DI AS": "Adidas", "ON RU I G": "On Running",
+    "ON RU": "On Running", "B RB RRY": "Burberry", "RB RRY": "Burberry",
+    "B L IA A": "Balenciaga", "BL IA A": "Balenciaga", "B L NC G": "Balenciaga",
+    "AIR J RD N": "Air Jordan", "A T YX": "Arc'teryx", "AR E AN W RP": "Arte Antwerp",
+    "A EX D R W NG": "Alexander Wang", "BR IN D AD": "Brain Dead",
+    "B TT A V N TA": "Bottega Veneta", "BR N L O C CI L I": "Brunello Cucinelli",
+    "C LI E": "Celine", "C A H": "Coach", "C A E": "Chanel", "CO M A": "Columbia",
+    "C TZ": "Corteiz", "C S BL C": "Casablanca", "C L IN K E N": "Calvin Klein",
+    "C N A G E": "Canada Goose", "D E E": "Diesel", "D Q R D2": "Dsquared2",
+    "D LC GA B A": "Dolce & Gabbana", "E P R A M N": "Emporio Armani",
+    "GI EN H": "Givenchy", "H R E": "Hermes", "H G B S": "Hugo Boss",
+    "H M N MA E": "Human Made", "LE IS": "Levi's", "L UL M N": "Lululemon",
+    "L O P A A": "Loro Piana", "MA MA A": "Max Mara", "M MM T": "Mammut",
+    "M U M U": "Miu Miu", "M T B L": "Montbell", "MA TI E R E": "Martine Rose",
+    "M SE K CK S": "Moose Knuckles", "M S N K S N": "Maison Kitsuné",
+    "N C A": "NOCTA", "N W E A": "New Era", "OA L Y": "Oakley", "P A A": "Prada",
+    "P LA E": "Palace", "P D RA": "Pandora", "P TAG N A": "Patagonia",
+    "S C I": "Sacai", "S 5D R": "Sp5der", "SA T LA E": "Saint Laurent",
 }
 MASK_GAP = r"[\s.*_/-]+"
 SUPPLIER_MASK_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:" + "|".join(MASK_GAP.join(code.split()) for code in SUPPLIER_MASKS)
+    r"(?<![A-Za-z0-9])(?:" + "|".join(MASK_GAP.join(code.split()) for code in sorted(SUPPLIER_MASKS, key=len, reverse=True))
     + r")(?![A-Za-z0-9])", re.I)
 WEAR_NOTE = re.compile(
     r"\s*[（(]\s*i\s*['’]?m\s*\d{2,3}\s*cm\s*[,/]?\s*\d{2,3}\s*kg\s*"
@@ -465,6 +509,10 @@ def supplier_label(value):
     text = WEAR_NOTE.sub(" ", value or "").replace("🔥", " ").replace("\ufe0f", "")
     text = SUPPLIER_MASK_RE.sub(
         lambda m: SUPPLIER_MASKS.get(re.sub(MASK_GAP, " ", m[0].upper()), m[0]), text)
+    # Two remaining letters are useful only as separate supplier tokens. Keep
+    # SKU fragments and ordinary words ("do", "nk", "PA") out of these rules.
+    text = re.sub(r"(?<!\w)(N K|D O)(?=\s+(?:TF\s+)?(?:T-?SHIRTS?|SWEATERS?|HOODIES?|JACKETS?|PANTS|SHORTS|LONG SLEEVE|SNEAKERS?|BAGS?|CAPS?|SHOES?|TOP|SUIT)\b)",
+                  lambda m: {"N K":"Nike","D O":"Dior"}[m[1]], text)
     return canonical_label(text.strip())
 
 
@@ -504,11 +552,6 @@ def card_name(raw, category):
     brand = brand_of(raw)
     kind = card_type(raw)
     en, ru = kind[1:] if kind and kind[0] == category else CARD_DEFAULT.get(category, ("Item", "Товар"))
-    if not brand:
-        prefix = CARD_PATTERN.split(raw, maxsplit=1)[0]
-        words = [w for w in prefix.split() if re.fullmatch(r"[a-zA-Z]{2,}", w)
-                 and w.lower() not in {"product","item","clothing","shoes","album","yupoo","new","batch","size","standard"}]
-        brand = " ".join(words[:2])
     return f"{brand} {en} / {ru}".strip()
 
 
@@ -941,7 +984,7 @@ def parse_price_sizes_cat(title: str, aid: str = ""):
     cat = explicit_category(title) or guess_category(title)
     sizes = parse_sizes_from_title(title, cat)
     clean_name = public_name(clean_yupoo_title(title))
-    latin_name = re.sub(r"[^A-Za-z0-9\s\-_/&+()\[\].,:#]+", " ", clean_name)
+    latin_name = re.sub(r"[^A-Za-zéÉçÇ'0-9\s\-_/&+()\[\].,:#]+", " ", clean_name)
     latin_name = re.sub(r"\s+", " ", latin_name).strip()
     if len(latin_name) < 3 and latin_name not in BRAND_CODES:
         latin_name = english_fallback_name(cat, aid or str(abs(hash(title or "item")) % 10000))
@@ -1973,6 +2016,66 @@ async def vision_batch(message, limit, target, retry=False, deep=False):
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
+
+
+mask_report_lock = asyncio.Lock()
+
+
+def unresolved_labels(rows):
+    """Use the storefront rules on a bounded page of data, without any photo or supplier requests."""
+    missing = []
+    for row in rows:
+        source, hint, desc = supplier_labels(row)
+        if any(brand_of(v) for v in (row["title"], source, hint, desc)):
+            continue
+        if row["category"] == "Обувь" and brand_of(shoe_model(english_name(model_name(source), row["category"], row["id"]))):
+            continue
+        # Keep original letter fragments, even single letters. Do not export descriptions or links.
+        original = row["title"] or row["name"] or ""
+        original = re.split(r"https?://|www\.|whatsapp|telegram|@", original, flags=re.I)[0]
+        original = " ".join(WEAR_NOTE.sub("", original).split())[:120]
+        prefix = CARD_PATTERN.split(original, 1)[0]
+        key = " ".join(re.findall(r"[A-ZА-ЯЁ][A-ZА-ЯЁ0-9']*", prefix.upper()))[:60]
+        missing.append((key or "(без букв перед типом)", row["id"], original))
+    return missing
+
+
+@dp.message_handler(commands=["masks"], state="*")
+async def mask_report(message: types.Message):
+    if message.chat.type != "private" or not is_admin(message.from_user):
+        return
+    if mask_report_lock.locked():
+        return await message.answer("Отчёт уже готовится.")
+    async with mask_report_lock:
+        await message.answer("Проверяю сохранённые названия Yupoo. Фото не загружаю, товары не меняю.")
+        last, total, missing = 0, 0, 0
+        groups = {}
+        async with pool.acquire() as con:
+            hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
+        while True:
+            async with pool.acquire() as con:
+                rows = await con.fetch(f"""SELECT id,name,title,category,description,album_id,source,{hint}
+                    FROM products WHERE id>$1 AND active=1 AND source='yupoo'
+                    AND album_id IS DISTINCT FROM 'hoodie_main' ORDER BY id LIMIT 500""", last)
+            if not rows:
+                break
+            last = rows[-1]["id"]
+            total += len(rows)
+            unknown = await asyncio.get_running_loop().run_in_executor(None, unresolved_labels, rows)
+            missing += len(unknown)
+            for key, pid, title in unknown:
+                group = groups.setdefault(key, [0, []])
+                group[0] += 1
+                if len(group[1]) < 2:
+                    group[1].append(f"№{pid} {title}")
+        summary = f"Активных позиций Yupoo: {total}. Без бренда: {missing}. Групп для проверки: {len(groups)}."
+        if not groups:
+            return await message.answer(summary)
+        lines = [summary, "Количество — начало названия — примеры"]
+        for key, (count, examples) in sorted(groups.items(), key=lambda pair: -pair[1][0]):
+            lines.append(f"{count} — {key} — " + " | ".join(examples))
+        await message.answer_document(InputFile(io.BytesIO("\n".join(lines).encode()), filename="masks.txt"),
+                                      caption=summary)
 
 
 @dp.message_handler(commands=["names"], state="*")
@@ -3987,7 +4090,7 @@ function renderGrid(append = false) {
   const from = append ? grid.children.length : 0;
   const html = list.slice(from, visibleCount).map(p => `
     <div class="card ${selectedProductIds.has(p.id)?'bulk-selected':''}" data-product-id="${p.id}" onclick="cardClick(event,${p.id})" onpointerdown="startCardPress(event,${p.id})" onpointerup="cancelCardPress()" onpointerleave="cancelCardPress()" onpointercancel="cancelCardPress()" onpointermove="moveCardPress(event)" oncontextmenu="event.preventDefault()">
-      <div class="card-img-wrap"><img class="card-img" src="${p.photo_url}?w=360" loading="lazy" decoding="async" alt="" onerror="this.closest('.card').remove()"><div class="bulk-mark">✓</div><div style="position:absolute;right:8px;bottom:8px;background:rgba(0,0,0,.68);color:#fff;font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;" data-count-for="${p.id}">📷 ${photoCount(p)}</div><button class="favorite-heart ${isFav(p)?'active':''}" onclick="event.stopPropagation();toggleFavorite(${p.id})" aria-label="В избранное">${HEART}</button><div class="card-cat">${p.category}</div></div>
+      <div class="card-img-wrap"><img class="card-img" src="${p.photo_url}?w=360&cover=2" loading="lazy" decoding="async" alt="" onerror="this.closest('.card').remove()"><div class="bulk-mark">✓</div><div style="position:absolute;right:8px;bottom:8px;background:rgba(0,0,0,.68);color:#fff;font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;" data-count-for="${p.id}">📷 ${photoCount(p)}</div><button class="favorite-heart ${isFav(p)?'active':''}" onclick="event.stopPropagation();toggleFavorite(${p.id})" aria-label="В избранное">${HEART}</button><div class="card-cat">${p.category}</div></div>
       <div class="card-body">
         <div class="card-title">${p.name}</div>
         <div class="stock">✓ В наличии</div>
@@ -4120,7 +4223,7 @@ async function addAlbum() {
   const url = document.getElementById('adminAlbum').value.trim();
   if (await adminPost('add_album', {...photoTarget(), url})) await reopenProduct(id, color);
 }
-function renderFavorites(){const g=document.getElementById('favoritesGrid');const list=products.filter(isFav);g.innerHTML=list.length?list.map(p=>`<div class="card" onclick="openProduct(${p.id})"><div class="card-img-wrap"><img class="card-img" src="${p.photo_url}?w=360" loading="lazy" onerror="this.closest('.card').remove()"><button class="favorite-heart active" onclick="event.stopPropagation();toggleFavorite(${p.id})">${HEART}</button></div><div class="card-body"><div class="card-title">${p.name}</div><div class="stock">✓ В наличии</div><div class="card-price">${fmtMdl(p.price_mdl)}</div></div></div>`).join(''):'<div class="empty">В избранном пока пусто</div>'; }
+function renderFavorites(){const g=document.getElementById('favoritesGrid');const list=products.filter(isFav);g.innerHTML=list.length?list.map(p=>`<div class="card" onclick="openProduct(${p.id})"><div class="card-img-wrap"><img class="card-img" src="${p.photo_url}?w=360&cover=2" loading="lazy" onerror="this.closest('.card').remove()"><button class="favorite-heart active" onclick="event.stopPropagation();toggleFavorite(${p.id})">${HEART}</button></div><div class="card-body"><div class="card-title">${p.name}</div><div class="stock">✓ В наличии</div><div class="card-price">${fmtMdl(p.price_mdl)}</div></div></div>`).join(''):'<div class="empty">В избранном пока пусто</div>'; }
 function beginBulkSelection(pid){if(!isAdmin())return;selectedProductIds.add(Number(pid));updateBulkToolbar();renderGrid();}
 let pressX=0,pressY=0;
 function startCardPress(e,pid){longPressTriggered=false;if(!isAdmin()||e.target.closest('button'))return;longPressTriggered=false;pressX=e.clientX;pressY=e.clientY;clearTimeout(longPressTimer);longPressTimer=setTimeout(()=>{longPressTriggered=true;startDrag(pid);},450);}
@@ -4663,7 +4766,7 @@ async def rebuild_catalog():
             async with pool.acquire() as con:
                 hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
                 rows = await con.fetch(
-                    f"SELECT id,category_manual,category,name,description,price,price_cny,sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,{hint} FROM products WHERE active=1 ORDER BY (source='yupoo') DESC, id DESC LIMIT $1",
+                    f"SELECT id,category_manual,category,name,description,price,price_cny,sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,photos_manual,{hint} FROM products WHERE active=1 ORDER BY (source='yupoo') DESC, id DESC LIMIT $1",
                     CATALOG_LIMIT,
                 )
             catalog_cache["bodies"] = await loop.run_in_executor(None, build_catalog, rows)
@@ -4779,6 +4882,8 @@ def build_catalog(rows):
     bodies = {admin: gzip.compress(payload + b',"is_admin":' + flag + b'}', 3, mtime=0)
               for admin, flag in ((False, b"false"), (True, b"true"))}
     bodies["covers"] = {r["id"]: r["photo_url"] for r in rows if r["photo_url"]}
+    bodies["auto_covers"] = {r["id"] for r in rows if r["source"] == "yupoo"
+                             and not r.get("photos_manual") and r["id"] in photos}
     bodies["photos"] = photos
     return bodies
 
@@ -4858,6 +4963,69 @@ async def handle_my_orders_api(request):
     return web.json_response(out)
 
 
+def is_size_chart(body):
+    """Conservative test for a bright striped table with repeated text columns."""
+    from statistics import median
+    try:
+        with Image.open(io.BytesIO(body)) as source:
+            if source.width * source.height > 4000000:
+                return False
+            source.draft("RGB", (224,224))
+            im = source.convert("RGB").resize((112,112))
+    except Exception:
+        return False
+    gray = im.convert("L")
+    if sum(gray.histogram()[214:]) < 0.62 * 112 * 112:
+        return False
+    rgb = im.tobytes()
+    pale = sum(1 for px in zip(rgb[0::3], rgb[1::3], rgb[2::3])
+               if min(px)>213 and max(px)-min(px)<16)
+    if pale < 0.62 * 112 * 112:
+        return False
+    grid = gray.tobytes()
+    last = stripes = runs = 0
+    previous_text = False
+    for i in range(0,len(grid),112):
+        line = grid[i:i+112]
+        level = median(line)
+        if level > 218 and sum(abs(n-level)<8 for n in line) >= 88:
+            if last and abs(level-last)>9:
+                stripes += 1
+            last = level
+        columns = sum(min(line[j:j+28]) < level-32 for j in range(0,112,28))
+        text = level>220 and columns>=3 and sum(x<level-32 for x in line)<=38
+        if text and not previous_text:
+            runs += 1
+        previous_text = text
+    return stripes >= 3 and runs >= 3
+
+
+async def catalog_thumbnail(pid, cover, response):
+    bodies = catalog_cache["bodies"] or {}
+    if pid not in bodies.get("auto_covers", ()) or bodies["covers"].get(pid) != cover:
+        return response
+    # Work only on thumbnails already requested for the grid. Do not touch gallery or DB.
+    loop = asyncio.get_running_loop()
+    if not await loop.run_in_executor(None, is_size_chart, response.body):
+        return response
+    groups = json.loads(bodies["photos"][pid])
+    key = photo_key(cover)
+    for group in groups.values():
+        if not isinstance(group,list) or not any(isinstance(u,str) and photo_key(u)==key for u in group):
+            continue
+        candidates = [u for u in group if isinstance(u,str) and photo_key(u)!=key
+                      and vision_source(u).startswith("https://photo.yupoo.com/")]
+        for url in candidates[:2]:
+            try:
+                other = await asyncio.wait_for(yupoo_small(vision_source(url)), 2.5)
+            except asyncio.TimeoutError:
+                break
+            if other is not None and not await loop.run_in_executor(None, is_size_chart, other.body):
+                return other
+        break
+    return response
+
+
 async def handle_img(request):
     pid = int(request.match_info["pid"])
     cached = (catalog_cache["bodies"] or {}).get("covers", {}).get(pid)
@@ -4867,9 +5035,12 @@ async def handle_img(request):
         async with pool.acquire() as con:
             row = await con.fetchrow("SELECT photo_id, photo_url FROM products WHERE id=$1", pid)
     if row and row["photo_url"]:
-        if request.query.get("w") and (small := await yupoo_small(row["photo_url"])):
-            return small
-        return await proxy_image_response(row["photo_url"], 360 if request.query.get("w") else 800)
+        if request.query.get("w"):
+            small = await yupoo_small(row["photo_url"])
+            if small is None:
+                small = await proxy_image_response(row["photo_url"], 360)
+            return await catalog_thumbnail(pid, row["photo_url"], small)
+        return await proxy_image_response(row["photo_url"], 800)
 
     photo_id = row["photo_id"] if row else None
     if not photo_id:
