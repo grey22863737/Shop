@@ -823,7 +823,9 @@ def group_variants(items):
             head.setdefault("search", head["name"])
             head.update(name=display, description=desc)
         if manual:
-            head.update(name=manual, description=f"Model: {manual}")
+            measures = measurements(desc)
+            head.setdefault("search", head["name"])
+            head.update(name=manual, description=manual + (f" · Замеры: {measures}" if measures else ""))
         out.append(head)
     return out
 
@@ -1430,6 +1432,328 @@ class AddAdmin(StatesGroup):
 async def global_errors_handler(update, exception):
     log.exception(f"Handler error: {exception}")
     return True
+
+
+# Local recognition is optional. The shop runs without the model and its dependencies.
+vision_job = None
+vision_cancel = asyncio.Event()
+VISION_ROW = """SELECT p.id,p.name,p.title,p.category,p.photo_id,p.photo_url,p.color_photos,
+   p.description,p.album_id,p.source,p.supplier_hint FROM products p"""
+VISION_TABLE = """CREATE TABLE IF NOT EXISTS shop_photo_review(
+    pid BIGINT PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+    signature TEXT NOT NULL, label TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL,
+    strong BOOLEAN NOT NULL, changed_at TIMESTAMPTZ NOT NULL DEFAULT now())"""
+
+
+def vision_signature(row):
+    fields = ("name","category","photo_id","photo_url","color_photos","album_id","supplier_hint","description")
+    return hashlib.sha256(json.dumps([row[k] for k in fields]).encode()).hexdigest()[:20]
+
+
+def vision_urls(row):
+    try:
+        groups = photo_groups(row)
+    except (ValueError, TypeError):
+        groups = {}
+    cover = row["photo_url"]
+    if not cover and row["photo_id"] and row["photo_id"] != DEFAULT_PHOTO_ID:
+        cover = "tg:" + row["photo_id"]
+    # Keep to the cover variant. Do not infer a label from a different color block.
+    arr = next((v for v in groups.values() if v and cover in v),
+               next((v for v in groups.values() if v), []))
+    unique = {}
+    for url in [cover, *arr]:
+        if url and (url.startswith("tg:") or url.startswith("https://photo.yupoo.com/")):
+            unique.setdefault(photo_key(url), url)
+    urls = list(unique.values())
+    return list(dict.fromkeys([urls[0], urls[-1], urls[len(urls)//2]])) if urls else []
+
+
+async def vision_image(url, client):
+    if url.startswith("tg:"):
+        fid = url[3:]
+        if fid in img_cache:
+            return img_cache[fid][0]
+        info = await bot.get_file(fid)
+        if info.file_size and info.file_size > 6000000:
+            return None
+        url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{info.file_path}"
+    elif not url.startswith("https://photo.yupoo.com/"):
+        return None
+    async with client.get(url, timeout=10, allow_redirects=False) as response:
+        if response.status != 200 or (response.content_length or 0) > 6000000:
+            return None
+        data = bytearray()
+        async for chunk in response.content.iter_chunked(65536):
+            data.extend(chunk)
+            if len(data) > 6000000:
+                return None
+        return bytes(data)
+
+
+def vision_suggestion(row, results):
+    from collections import Counter
+    if not results:
+        return "", "Фото недоступны", False
+    old = canonical_label(row["name"] or "")
+    brand_before = brand_of(old) or brand_of(row["supplier_hint"]) or brand_of(row["description"])
+    kind_before = card_type(old) or card_type(row["supplier_hint"] or "")
+    # Similarities are ranking signals, not calibrated probabilities.
+    written, logos, types_seen = Counter(), Counter(), Counter()
+    for item in results:
+        words = canonical_label(" ".join(item["text"].split()))
+        hits = {brand_of(m[0]) for m in CARD_BRAND.finditer(words)
+                if len(m[0]) >= 4 and m[0].lower() not in ("represent","essential","essentials")}
+        written.update(hits - {""})
+        name, score, gap = item["brand"]
+        if name and score >= 0.235 and gap >= 0.005:
+            logos[brand_of(name) or name] += 1
+        kind, score, gap = item["kind"]
+        if kind and score >= 0.22 and gap >= 0.001:
+            types_seen[kind] += 1
+    if len(written) > 1:
+        return "", "На фото разные марки", False
+    brand = next(iter(written), "")
+    notes = []
+    if brand:
+        notes.append("надпись на фото")
+    elif len(logos) == 1 and max(logos.values()) >= 2:
+        brand = next(iter(logos))
+        notes.append("визуальное сходство на двух фото")
+    elif len(logos) == 1 and any(x["brand"][2] >= 0.006 and x["brand"][1] >= 0.25 and x["brand"][0] for x in results):
+        brand = next(iter(logos))
+        notes.append("предположение по одному фото — проверь логотип")
+    if not brand:
+        brand = brand_before
+        if brand:
+            notes.append("бренд из карточки")
+    if not brand:
+        return "", "Бренд не определён", False
+    kind = None
+    if types_seen:
+        winner, votes = types_seen.most_common(1)[0]
+        if votes * 2 > sum(types_seen.values()) and (votes >= 2 or not kind_before):
+            kind = card_type(winner)
+    if kind and kind[0] != row["category"]:
+        return "", "Тип вещи не совпадает с разделом", False
+    if kind:
+        notes.append("тип по фото")
+    else:
+        kind = kind_before
+        notes.append("тип из карточки")
+    if not kind or kind[0] != row["category"]:
+        return "", "Тип не определён", False
+    if brand == brand_before and kind == kind_before and brand_of(old) == brand and card_type(old):
+        return "", "Уже совпадает", False
+    model = shoe_model(old) if kind[0] == "Обувь" else ""
+    if model and brand_of(model) and brand_of(model) != brand:
+        return "", "Бренд расходится с моделью обуви", False
+    prefix = model if model and brand.casefold() in model.casefold() else brand
+    label = f"{prefix} {kind[1]} / {kind[2]}"
+    strong = (written[brand] >= 2 and not brand_before and kind == kind_before
+              and types_seen[kind[1]] >= 1 and len(types_seen) == 1 and not (set(logos) - {brand}))
+    return label, ", ".join(notes), strong
+
+
+async def vision_review(message):
+    async with pool.acquire() as con:
+        row = await con.fetchrow(VISION_ROW.replace("SELECT ", "SELECT v.label,v.reason,v.signature, ", 1) +
+            """ JOIN shop_photo_review v ON v.pid=p.id WHERE p.active=1 AND coalesce(p.title,'')=''
+                AND v.status='pending' ORDER BY v.changed_at LIMIT 1""")
+    if not row:
+        return await message.answer("Предложений пока нет. /vision — проверить следующую партию.")
+    pid = row["id"]
+    caption = (f"Товар №{pid}\nСейчас: {escape(public_name(row['name'])[:100])}\n"
+               f"Предложение: <b>{escape(row['label'])}</b>\nОснование: {escape(row['reason'])}")
+    kb = InlineKeyboardMarkup()
+    for action, text in (("yes","Применить"),("no","Пропустить")):
+        kb.insert(InlineKeyboardButton(text, callback_data=f"vpic:{action}:{pid}:{row['signature']}"))
+    urls = vision_urls(row)
+    if urls:
+        try:
+            async with ClientSession() as client:
+                img = await vision_image(urls[0], client)
+            if img:
+                return await bot.send_photo(message.chat.id, InputFile(io.BytesIO(img), filename="photo.jpg"),
+                                            caption=caption, reply_markup=kb, protect_content=True)
+        except Exception:
+            pass
+    await message.answer(caption + "\nНе удалось показать фото. Сверь товар перед применением.", reply_markup=kb)
+
+
+async def vision_decide(pid, signature, accept, strong_only=False):
+    async with pool.acquire() as con, con.transaction():
+        rec = await con.fetchrow("SELECT * FROM shop_photo_review WHERE pid=$1 AND status='pending' FOR UPDATE", pid)
+        if not rec or rec["signature"] != signature or (strong_only and not rec["strong"]):
+            return "Уже обработано"
+        status = "skipped"
+        if accept:
+            row = await con.fetchrow(VISION_ROW + " WHERE p.id=$1 AND p.active=1 FOR UPDATE",pid)
+            if not row or row["title"] or vision_signature(row) != signature:
+                status = "stale"
+            else:
+                await con.execute("UPDATE products SET title=$1 WHERE id=$2", rec["label"], pid)
+                status = "applied"
+        await con.execute("UPDATE shop_photo_review SET status=$1,changed_at=now() WHERE pid=$2",status,pid)
+    return {"applied":"Применено","skipped":"Пропущено","stale":"Карточка изменилась, оставил как есть"}[status]
+
+
+async def vision_refresh():
+    async with catalog_lock:
+        catalog_cache["bodies"] = None
+        refresh_catalog()
+
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("vpic:"), state="*")
+async def vision_callback(call: types.CallbackQuery):
+    if not is_admin(call.from_user):
+        return await call.answer("Нет доступа")
+    _, action, pid, sig = call.data.split(":")
+    result = await vision_decide(int(pid), sig, action == "yes")
+    if result == "Применено":
+        await vision_refresh()
+    await call.answer(result)
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await vision_review(call.message)
+
+
+async def vision_batch(message, limit, target):
+    from collections import Counter
+    folder = os.path.dirname(os.path.abspath(__file__))
+    worker = os.path.join(folder, "shop_vision.py")
+    python = os.path.join(folder, ".vision-env", "bin", "python")
+    if not all(os.path.isfile(p) for p in (python,worker,os.path.join(folder,".shop-model","vectors.npz"))):
+        return await message.answer("Сначала установи модель на сервере.")
+    proc = None
+    stats = Counter()
+    scanned = 0
+    try:
+        proc = await asyncio.create_subprocess_exec(python, "-u", worker, stdin=-1, stdout=-1)
+        last = 9223372036854775807
+        await message.answer("Смотрю сохранённые фото. Каталог не меняю. Остановка — /vision stop")
+        async with ClientSession() as client:
+            while scanned < limit and not vision_cancel.is_set():
+                async with pool.acquire() as con:
+                    rows = await con.fetch(VISION_ROW + """ LEFT JOIN shop_photo_review v ON p.id=v.pid
+                        WHERE p.active=1 AND coalesce(p.title,'')='' AND p.id<$1
+                        AND (($2::bigint IS NULL AND (v.pid IS NULL OR v.status='stale'
+                             OR (v.status='offline' AND v.changed_at < now()-interval '12 hours')))
+                            OR p.id=$2) ORDER BY p.id DESC LIMIT $3""", last,target,min(50,limit-scanned))
+                if not rows:
+                    break
+                for row in rows:
+                    if vision_cancel.is_set():
+                        break
+                    last = row["id"]
+                    results = []
+                    seen_images = set()
+                    for url in vision_urls(row):
+                        if vision_cancel.is_set() or len(results) >= 2:
+                            break
+                        try:
+                            data = await vision_image(url,client)
+                        except Exception:
+                            continue
+                        if not data:
+                            continue
+                        digest = hashlib.sha256(data).digest()
+                        if digest in seen_images:
+                            continue
+                        seen_images.add(digest)
+                        proc.stdin.write(base64.b64encode(data)+b"\n")
+                        await asyncio.wait_for(proc.stdin.drain(),30)
+                        raw = await asyncio.wait_for(proc.stdout.readline(),45)
+                        if not raw:
+                            raise RuntimeError("worker stopped")
+                        item = json.loads(raw)
+                        if "error" not in item:
+                            results.append(item)
+                    if vision_cancel.is_set():
+                        break
+                    label, reason, strong = vision_suggestion(row,results)
+                    status = "pending" if label else ("offline" if not results else "unknown")
+                    async with pool.acquire() as con:
+                        await con.execute("""INSERT INTO shop_photo_review(pid,signature,label,reason,strong,status)
+                            VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(pid) DO UPDATE SET
+                            signature=excluded.signature,label=excluded.label,reason=excluded.reason,
+                            strong=excluded.strong,status=excluded.status,changed_at=now()
+                            WHERE shop_photo_review.status <> 'applied'""",
+                            last,vision_signature(row),label,reason,strong,status)
+                    scanned += 1
+                    stats[status if label or not results else reason] += 1
+                    stats["strong"] += int(strong)
+                    if scanned % 250 == 0 and scanned < limit:
+                        await message.answer(f"Проверено {scanned}. Предложений: {stats['pending']}.")
+                    if scanned >= 10 and scanned == stats["offline"]:
+                        await message.answer("Первые 10 товаров без доступных фото. Останавливаю проверку.")
+                        vision_cancel.set()
+                        break
+        summary = [f"Проверено: {scanned}. Предложений: {stats['pending']}.",
+                   f"Недоступны фото: {stats['offline']}. Две совпавшие надписи и подтверждённый тип: {stats['strong']}."]
+        summary += [f"{k}: {v}" for k,v in stats.items() if k not in ("pending","offline","strong")]
+        if stats["pending"]:
+            summary.append("/review — посмотреть предложения.")
+        await message.answer("\n".join(summary))
+        if stats["pending"]:
+            await vision_review(message)
+    except Exception as exc:
+        log.error("Photo recognition: %s", type(exc).__name__)
+        await message.answer(f"Распознавание прервано ({type(exc).__name__}). Проверено: {scanned}.")
+    finally:
+        if proc is not None and proc.returncode is None:
+            proc.stdin.close()
+            try:
+                await asyncio.wait_for(proc.wait(), 4)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+
+
+@dp.message_handler(commands=["vision","review","vision_apply"], state="*")
+async def vision_command(message: types.Message):
+    global vision_job
+    if not is_admin(message.from_user) or message.chat.type != "private":
+        return
+    cmd, _, arg = message.text.strip().partition(" ")
+    cmd, arg = cmd.split("@")[0], arg.strip().lower()
+    if cmd == "/vision" and arg == "stop":
+        vision_cancel.set()
+        return await message.answer("Остановка запрошена.")
+    async with pool.acquire() as con:
+        await ensure_supplier_hint(con)
+        await con.execute(VISION_TABLE)
+    if cmd == "/review":
+        return await vision_review(message)
+    if cmd == "/vision_apply":
+        async with pool.acquire() as con:
+            rows = await con.fetch("SELECT pid,signature FROM shop_photo_review WHERE status='pending' AND strong ORDER BY changed_at LIMIT 100")
+        if arg != "yes":
+            return await message.answer(f"Найдено {len(rows)} предложений с двумя совпавшими надписями и совпадением типа. "
+                                        "Чтобы применить до 100 таких предложений, отправь /vision_apply yes")
+        count = 0
+        try:
+            for row in rows:
+                count += int(await vision_decide(row["pid"],row["signature"],True,True) == "Применено")
+        finally:
+            if count:
+                await vision_refresh()
+        return await message.answer(f"Применено: {count}.")
+    if vision_job is not None and not vision_job.done():
+        return await message.answer("Проверка уже запущена. /vision stop — остановить.")
+    target = None
+    if re.fullmatch(r"id [0-9]{1,18}",arg):
+        target, limit = int(arg[3:]), 1
+    elif arg == "all":
+        limit = 1000000
+    elif not arg or re.fullmatch(r"[0-9]{1,4}",arg):
+        limit = min(1000,max(1,int(arg or "5")))
+    else:
+        return await message.answer("/vision 5 — пять товаров, /vision all — весь каталог, /vision id 123 — конкретный товар.")
+    vision_cancel.clear()
+    vision_job = asyncio.create_task(vision_batch(message,limit,target))
 
 
 @dp.message_handler(commands=["start"], state="*")
@@ -4065,7 +4389,8 @@ def build_catalog(rows):
         cp = cp_check if isinstance(cp_check, dict) else {}
         supplier = r["source"] == "yupoo" and r["album_id"] != "hoodie_main"
         if supplier and not r["category_manual"]:
-            corrected = explicit_category(r["name"]) or explicit_category(r["supplier_hint"] or "")
+            verified_type = card_type(r["title"] or "")
+            corrected = verified_type[0] if verified_type else (explicit_category(r["name"]) or explicit_category(r["supplier_hint"] or ""))
             if corrected and corrected != r["category"]:
                 r = dict(r, category=corrected)
         name = model_name(canonical_label(r["name"])) if supplier else public_name(r["name"])
@@ -4079,6 +4404,8 @@ def build_catalog(rows):
             key = None
         if r["title"]:
             title, key = r["title"], (r["category"], "title", r["title"].lower())
+            if supplier and r["category"] == "Обувь" and not shoe_model(title) and " / " in title:
+                key = ("unidentified-shoe", r["id"])
         raw_brand = brand_of(r["title"]) or brand_of(r["name"]) or brand_of(r["supplier_hint"]) or brand_of(r["description"])
         shoe = shoe_model(name) if supplier and r["category"] == "Обувь" else None
         if shoe and not raw_brand:
@@ -4112,7 +4439,7 @@ def build_catalog(rows):
             measures = measurements(r["description"]) or measurements(r["name"])
             data[-1]["_display"] = display
             data[-1]["description"] = display + (f" · Замеры: {measures}" if measures else "")
-    merge_same_names([x for x in data if not x.get("_supplier")])
+    merge_same_names([x for x in data if not x.get("_supplier") and not x["_manual"]])
     for item in data:
         if source := item.pop("_supplier", False):
             item["_key"] = supplier_group(item["category"], item["name"], item["brand"],
