@@ -2172,15 +2172,27 @@ async def sync_existing(url, message, sub):
     page_reasons = Counter()
     page = 1
     from_db = repair and not single and urlparse(url).path.rstrip("/") == "/albums"
-    while not single and not from_db:
+    live, covers, routes = set(), {}, {}
+    if from_db:
+        url = f"https://{sub}.x.yupoo.com/albums/"
+    while not single:
         reason = ""
         try:
             html, reason = await sync_page(f"{url}{'&' if '?' in url else '?'}page={page}", True)
+            if from_db and reason == "HTTP 404":
+                html, reason = await sync_page(f"{url.rstrip('/')}?page={page}", True)
             if reason:
                 log.warning("Supplier %s page %s: %s", sub, page, reason)
             if not html or re.search(r"<title[^>]*>[^<]*(captcha|access denied|just a moment|安全验证)", html, re.I):
                 raise ValueError("empty or blocked page")
-            new = {a["album_id"] for a in extract_category_albums(html)} - ids
+            albums = extract_category_albums(html)
+            new = {a["album_id"] for a in albums} - live
+            if from_db:
+                for a in albums:
+                    if a["cover_url"]:
+                        covers.setdefault(photo_key(a["cover_url"]), set()).add(a["album_id"])
+                for aid, suffix in re.findall(r"""href=["'](?:https?://[^/]+)?/albums/(\d+)(/?(?:\?[^"'<>]*)?)["']""", html, re.I):
+                    routes[aid] = unescape(suffix)
         except Exception as exc:
             page_reasons[reason or type(exc).__name__] += 1
             page_errors.append(page)
@@ -2192,8 +2204,12 @@ async def sync_existing(url, message, sub):
             if not re.search(rf"[?&;]page={page+1}(?!\d)", html):
                 break
             page_errors.append(page)
-        ids.update(new)
+        live.update(new)
+        if not from_db:
+            ids.update(new)
         page += 1
+        if from_db and (not new or page > 1500):
+            break
     if not ids and not from_db and not page_errors:
         return await message.reply("⚠️ Не удалось прочитать список альбомов.")
     async with pool.acquire() as con:
@@ -2223,6 +2239,14 @@ async def sync_existing(url, message, sub):
     stats, details = Counter(), Counter()
     problems = []
 
+    async def fetch_current(aid):
+        root = f"https://{sub}.x.yupoo.com/albums/{aid}"
+        for suffix in dict.fromkeys((routes.get(aid, "?uid=1"), "?uid=1", "")):
+            result, reason = await sync_page(root + suffix)
+            if result or reason not in ("HTTP 404", "Альбом недоступен"):
+                return result, reason
+        return None, reason
+
     async def process(aid):
         try:
             if from_db and all(
@@ -2232,10 +2256,30 @@ async def sync_existing(url, message, sub):
                 for r in linked[aid]
             ):
                 return "Без изменений"
-            result, reason = await sync_page(f"https://{sub}.x.yupoo.com/albums/{aid}?uid=1")
+            saved = set()
+            candidates = set()
+            if from_db:
+                for row in linked[aid]:
+                    for u in [row["photo_url"]] + [u for arr in photo_groups(row).values() for u in arr]:
+                        if u and "photo.yupoo.com/" in u:
+                            saved.add(photo_key(u))
+                candidates = set().union(*(covers.get(k, set()) for k in saved)) - {aid}
+            result, reason = await fetch_current(aid)
+            if not result and reason in ("HTTP 404", "Альбом недоступен") and len(candidates) == 1:
+                replacement = next(iter(candidates))
+                if replacement in linked:
+                    return "Новый альбом уже привязан"
+                result, reason = await fetch_current(replacement)
+                if result:
+                    matches = saved.intersection(map(photo_key, result[1]))
+                    if len(matches) < 2 or matches != saved:
+                        return "Не подтверждена замена"
+                    details["recovered"] += 1
             if not result:
                 return reason
             html, photos = result
+            if saved and saved.isdisjoint(map(photo_key, photos)):
+                return "Фото не совпали"
             pairs = match_album(aid, photos, linked, index)
             if not pairs:
                 return "Нет связи" if pairs == [] else "Неоднозначно"
@@ -2325,13 +2369,30 @@ async def sync_existing(url, message, sub):
         if status not in ("Обновлено", "Будет обновлено", "Без изменений"):
             problems.append(f"{status}\thttps://{sub}.x.yupoo.com/albums/{aid}")
     try:
-        await run_album_batches(sorted(ids, key=lambda a: a not in linked), handle)
+        if from_db:
+            # Check live IDs first. Stop a long series of missing links.
+            pending = sorted(ids, key=lambda a: (a not in live, -int(a)))
+            misses = 0
+            for start in range(0, len(pending), 16):
+                before = stats["HTTP 404"]
+                batch = pending[start:start+16]
+                await run_album_batches(batch, handle)
+                misses = misses + len(batch) if stats["HTTP 404"] - before == len(batch) else 0
+                if misses >= 64 and start + len(batch) < len(pending):
+                    remaining = pending[start+len(batch):]
+                    stats["Отложено после серии 404"] = len(remaining)
+                    problems.extend(f"Отложено\thttps://{sub}.x.yupoo.com/albums/{a}" for a in remaining)
+                    break
+        else:
+            await run_album_batches(sorted(ids, key=lambda a: a not in linked), handle)
     finally:
         if not preview:
             async with catalog_lock:
                 catalog_cache["time"] = float("-inf")
                 refresh_catalog()
-    report = ["Предпросмотр" if preview else "Проверка завершена", f"Альбомов к проверке: {len(ids)}"]
+    report = ["Предпросмотр" if preview else ("Проверка приостановлена" if stats["Отложено после серии 404"] else "Проверка завершена"), f"Альбомов к проверке: {len(ids)}"]
+    if from_db:
+        report.append(f"В списке поставщика: {len(live)}. Найдено по фото: {details['recovered']}")
     report.extend(f"{k}: {v}" for k,v in stats.items())
     report.extend([f"Карточек с новыми фото: {details['cards']}", f"Новых фото: {details['photos']}",
                    f"Карточек с новым брендом: {details['brands']}"])
@@ -3660,7 +3721,7 @@ async def rebuild_catalog():
         return catalog_cache["bodies"]
 
 
-def supplier_group(category, name, brand, display, fallback):
+def supplier_group(category, name, brand, display, fallback, source="", price=None):
     # Use the source title, before the shorter display name drops model details.
     model = shoe_model(name) if category == "Обувь" else None
     if model:
@@ -3671,8 +3732,13 @@ def supplier_group(category, name, brand, display, fallback):
     core = re.sub(r"\b(?:colou?r(?:way)?|print|pattern|принт|рисунок)\s*#?\s*\d+\b", " ", core, flags=re.I)
     core = re.sub(r"\b(?:ч[её]рн|бел|син|красн|сер)(?:ый|ая|ое|ие|ий|яя)\b", " ", core, flags=re.I)
     words = " ".join(re.findall(r"[a-zа-яё0-9]+", core.casefold()))
-    if brand and kind and kind[0] == category:
-        return (category, brand, kind[1], words)
+    if kind and kind[0] == category:
+        # Ignore supplier print and stock numbers, retain named models and shoe numbers.
+        if category != "Обувь":
+            words = re.sub(r"\b(?:sku|art|item|no|code|style|id|#)\s*\d+\b", " ", words)
+            words = " ".join(w for w in words.split() if not w.isdigit())
+        family = brand or (source, price, display.casefold())
+        return (category, family, kind[1], words)
     if name_key(category, words):
         return (category, brand, display, words)
     return (category, brand, display, fallback) if fallback else None
@@ -3735,15 +3801,16 @@ def build_catalog(rows):
                 display = shoe + " / " + (card_type(raw) or ("", "", "Кроссовки"))[2]
                 if raw_brand and raw_brand.lower() not in shoe.lower():
                     display = raw_brand + " " + display
-            data[-1]["_supplier"] = True
+            cover = r["photo_url"] or next((u for arr in cp.values() for u in arr if u), "")
+            data[-1]["_supplier"] = photo_key(cover).split("/")[0].lower() if "photo.yupoo.com/" in cover else "yupoo"
             measures = measurements(r["description"]) or measurements(r["name"])
             data[-1]["_display"] = display
             data[-1]["description"] = display + (f" · Замеры: {measures}" if measures else "")
     merge_same_names([x for x in data if not x.get("_supplier")])
     for item in data:
-        if item.pop("_supplier", False):
+        if source := item.pop("_supplier", False):
             item["_key"] = supplier_group(item["category"], item["name"], item["brand"],
-                                           item["_display"], item["_key"])
+                                           item["_display"], item["_key"], source, item["price_mdl"])
     data = group_variants(data)
     total = sum(len(x["ids"]) for x in data)
     photos = {}
