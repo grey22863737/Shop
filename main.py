@@ -138,7 +138,7 @@ def webapp_full_url() -> str:
     if not WEBAPP_URL:
         return ""
     sep = "&" if "?" in WEBAPP_URL else "?"
-    return f"{WEBAPP_URL}{sep}v=128"
+    return f"{WEBAPP_URL}{sep}v=129"
 
 
 def price_bundle(price_rub: int, price_cny: float = 0):
@@ -552,6 +552,8 @@ def supplier_labels(row):
 
 
 def order_item_name(row):
+    if row["source"] == "yupoo" and (model := on_card_model(row)):
+        return model
     if row["title"]:
         return row["title"]
     name = public_name(row["name"])
@@ -805,8 +807,49 @@ SHOE_MODELS = (
 )
 
 
+ON_MODEL = re.compile(
+    r"(?<![a-z0-9])(?:on[\s-]*(?:running[\s-]*)?|昂跑\s*)?cloud[\s-]*"
+    r"(?P<line>monster|surfer|runner|swift|venture|stratus|horizon|vista|flow|flyer|"
+    r"boom|ultra|nova|tilt|rock|away|pulse|go|ace|spark|rift|roam|wander|sky|x)?"
+    r"[\s-]*(?P<version>[1-9](?:\.[0-9])?)?(?![a-z0-9])", re.I)
+ON_SUFFIX = re.compile(
+    r"[\s-]*(waterproof|wp|gtx|gore[- ]?tex|hyper|trail|next|peak|echo|"
+    r"coast|push|combo|federer|form|void|ease|lux|ad|re|mid|low|high|s|z|[1-9])"
+    r"(?![a-z0-9])", re.I)
+
+
+def on_model(label):
+    text = label or ""
+    m = ON_MODEL.search(text)
+    if not m:
+        return None
+    line = (m["line"] or "").lower()
+    if not line and (not m["version"] or re.match(r"[–—-]\d{2}", text[m.end():])):
+        return None
+    model = "On Cloud" + (" X" if line == "x" else line)
+    if m["version"]:
+        model += " " + m["version"]
+    pos = m.end()
+    while suffix := ON_SUFFIX.match(text, pos):
+        part = suffix[1].lower().replace("-", "").replace(" ", "")
+        model += " " + {"wp": "Waterproof", "gtx": "GTX", "goretex": "GTX",
+                         "ad": "AD"}.get(part, part.title())
+        pos = suffix.end()
+    return model
+
+
+def on_card_model(row):
+    title = row.get("title") or ""
+    if title and not re.fullmatch(r"(?:(?:On(?: Running)?|On Cloud)\s+)?(?:Footwear|Shoes|Sneakers)\s*/\s*(?:Обувь|Кроссовки)|On Cloud", title.strip(), re.I):
+        return on_model(title)
+    return next((model for field in ("name", "supplier_hint", "description")
+                 if (model := on_model(row.get(field)))), None)
+
+
 @lru_cache(maxsize=8192)
 def shoe_model(name: str):
+    if model := on_model(name):
+        return model
     for pattern, title in SHOE_MODELS:
         m = re.search(pattern, name, re.I)
         if not m:
@@ -2566,14 +2609,131 @@ async def sync_album_list_page(url: str, message: types.Message, sub: str, categ
     )
 
 
-async def import_album(alb: dict, sub: str, category_hint: str = "", strict: bool = False) -> str:
+async def import_supplier_albums(message, sub):
+    """Import the supplier index, preserving existing card IDs and manual edits."""
+    from collections import Counter
+    base = f"https://{sub}.x.yupoo.com"
+    counts = Counter()
+    albums = {}
+    finished = 0
+
+    async def report(state):
+        await message.reply(
+            f"{sub} • {state}\nПроверено {finished} из {len(albums)}. "
+            f"Добавлено: {counts['added']}. Дополнено: {counts['updated']}. "
+            f"Без изменений: {counts['kept']}. Ошибок: {counts['error']}.")
+
+    async def get(url, listing=False):
+        result, reason = await sync_page(url, listing, session)
+        if reason in ("HTTP 401", "HTTP 403", "HTTP 429", "HTTP 567", "Проверка доступа"):
+            raise SupplierUnavailable(reason)
+        return result, reason
+
+    try:
+        async with photo_sync_lock, ClientSession(headers={"User-Agent": "Mozilla/5.0", "Referer": base + "/"}) as session:
+            await message.reply(f"{sub} • собираю список альбомов со всех страниц.")
+            next_expected = False
+            for page in range(1, 1501):
+                html, reason = await get(f"{base}/albums/?page={page}", True)
+                if not html:
+                    if page > 1 and reason in ("HTTP 404", "Нет списка") and not next_expected:
+                        break
+                    raise SupplierUnavailable(f"страница {page} — {reason}")
+                next_expected = bool(re.search(rf"[?&;]page={page+1}(?!\d)", html))
+                before = len(albums)
+                for album in extract_category_albums(html):
+                    albums.setdefault(album["album_id"], album)
+                if len(albums) == before:
+                    if next_expected:
+                        raise SupplierUnavailable(f"повтор страницы {page}")
+                    break
+            else:
+                raise SupplierUnavailable("достигнут предел страниц")
+            if not albums:
+                return await message.reply("Список пуст. Товары не изменены.")
+            await report("начинаю импорт до 12 фото на расцветку")
+            failures = 0
+            for aid, album in albums.items():
+                link = f"{base}/albums/{aid}"
+                result, reason = await get(link + "?uid=1")
+                if not result and reason in ("HTTP 404", "Альбом недоступен"):
+                    result, reason = await get(link)
+                status = "error"
+                if result:
+                    try:
+                        status = await import_album(album, sub, strict=True, fetched=result)
+                    except Exception:
+                        log.exception("Import failed for %s/%s", sub, aid)
+                failures = failures + 1 if status == "error" and reason not in (
+                    "HTTP 404", "Альбом недоступен", "Инструкция вместо товара", "Нет фото") else 0
+                counts[status] += 1
+                finished += 1
+                if failures >= 5:
+                    raise SupplierUnavailable(reason or "пять ошибок обработки подряд")
+                if finished % 100 == 0:
+                    await report("импорт идёт")
+    except (SupplierFrozen, SupplierUnavailable) as exc:
+        await report("остановлено — " + (str(exc) or "магазин заморожен"))
+    except Exception:
+        log.exception("Supplier import failed: %s", sub)
+        await report("импорт прерван, проверь журнал shop")
+    else:
+        await report("обход завершён")
+    finally:
+        store_imports.discard(sub)
+        if counts["added"] or counts["updated"]:
+            async with catalog_lock:
+                catalog_cache["time"] = float("-inf")
+                refresh_catalog()
+
+
+async def extend_imported_card(con, aid, photos, model):
+    # Lock exact and split albums. Never re-enable hidden rows or replace manual galleries.
+    key = "yupoo_album:" + aid
+    rows = await con.fetch("""SELECT id, active, album_id, photos_manual, photo_url, color_photos,
+                              name, title, supplier_hint, description FROM products
+                              WHERE album_id=$1 OR album_id LIKE $2 FOR UPDATE""", key, key + ":%")
+    if not rows:
+        return None
+    row = rows[0]
+    if len(rows) != 1 or row["album_id"] != key or not row["active"]:
+        return "kept"
+    groups = photo_groups(row)
+    if row["photos_manual"] or len(groups) > 1:
+        return "kept"
+    saved = next(iter(groups.values()), [])
+    if not saved and row["photo_url"]:
+        saved.append(row["photo_url"])
+    seen = {photo_key(u) for u in saved}
+    if seen and seen.isdisjoint(map(photo_key, photos)):
+        return "kept"
+    fresh = missing_gallery_photos(photos, seen, len(saved))
+    hint = model if model and not on_card_model(row) else None
+    if not fresh and not hint:
+        return "kept"
+    groups[next(iter(groups), "Стандарт")] = saved + fresh
+    await con.execute("""UPDATE products SET color_photos=$2, supplier_hint=COALESCE($3,supplier_hint),
+                         photo_url=COALESCE(NULLIF(photo_url,''),$4) WHERE id=$1""",
+                      row["id"], json.dumps(groups, ensure_ascii=False), hint, (saved + fresh)[0])
+    return "updated"
+
+
+async def import_album(alb: dict, sub: str, category_hint: str = "", strict: bool = False, fetched=None) -> str:
     """Один альбом = товар: до 12 фото. strict: без фото не создаём, чтобы повторить позже."""
     aid = alb["album_id"]
     alb_title = alb["name"] or ""
-    alb_html, _, _ = await fetch_text_parallel(f"https://{sub}.x.yupoo.com/albums/{aid}")
+    if fetched is None:
+        alb_html, _, _ = await fetch_text_parallel(f"https://{sub}.x.yupoo.com/albums/{aid}")
+    else:
+        alb_html, photos = fetched
+    page_title = unescape(extract_album_page_info(alb_html, aid, sub, title_only=True)[0])
+    model = on_model(alb_title) or on_model(page_title)
+    if model and not on_model(alb_title):
+        alb_title = (alb_title + " " + page_title).strip()
     if supplier_page_issue(alb_html, album=True) or supplier_page_issue(f"<title>{escape(alb_title)}</title>", album=True):
         return "error"
-    photos = ordered_album_photos(alb_html) if alb_html else []
+    if fetched is None:
+        photos = ordered_album_photos(alb_html) if alb_html else []
     if alb_html and not alb_title:
         t2, _ = extract_album_page_info(alb_html, aid, sub)
         alb_title = t2
@@ -2589,6 +2749,11 @@ async def import_album(alb: dict, sub: str, category_hint: str = "", strict: boo
     price_cny, sizes, cat, clean_name = parse_price_sizes_cat(alb_title, aid)
     # Название модели иногда не содержит тип товара (например, GATs),
     # поэтому используем категорию самой Yupoo-коллекции как fallback.
+    if model:
+        cat = "Обувь"
+        sizes = parse_sizes_from_title(alb_title, cat)
+        if not on_model(clean_name):
+            clean_name = (model + " " + clean_name)[:120]
     if not explicit_category(alb_title) and cat == "Верхняя одежда" and category_hint in CATEGORIES and category_hint != "Верхняя одежда":
         cat = category_hint
         sizes = parse_sizes_from_title(alb_title, cat)
@@ -2604,7 +2769,11 @@ async def import_album(alb: dict, sub: str, category_hint: str = "", strict: boo
     colors_str = ",".join(groups.keys()) or "Стандарт"
 
     try:
-        async with pool.acquire() as con:
+        async with pool.acquire() as con, con.transaction():
+            if fetched is not None:
+                existing = await extend_imported_card(con, aid, fetched[1], model)
+                if existing:
+                    return existing
             pid, ins = await upsert_product(
                 con, cat, clean_name, album_description(cat, alb_title, alb_html),
                 rub, price_cny, cover, sizes, colors_str, "yupoo",
@@ -3636,6 +3805,15 @@ async def process_yupoo_message(message: types.Message):
                     collection_title = re.sub(r"<[^>]+>", " ", tm.group(1))
             hint = guess_category(collection_title)
             await sync_album_list_page(url, message, sub, hint)
+            return True
+
+        # A root URL imports the full index. Explicit page links keep their scope.
+        if m_sub and urlparse(url).path.rstrip("/") == "/albums" and not urlparse(url).query:
+            if sub in store_imports:
+                await message.reply("Импорт этого магазина уже идёт.")
+            else:
+                store_imports.add(sub)
+                asyncio.create_task(import_supplier_albums(message, sub))
             return True
 
         # Список всех альбомов
@@ -4892,7 +5070,10 @@ def build_catalog(rows):
         pb = product_bundle(r)
         cp = cp_check if isinstance(cp_check, dict) else {}
         supplier = r["source"] == "yupoo" and r["album_id"] != "hoodie_main"
-        if supplier and not r["category_manual"] and r["category"] not in SPECIAL_SECTIONS:
+        on = on_card_model(r) if supplier else None
+        if on and not r["category_manual"]:
+            r = dict(r, category="Обувь")
+        elif supplier and not r["category_manual"] and r["category"] not in SPECIAL_SECTIONS:
             verified_type = card_type(r["title"] or "")
             corrected = verified_type[0] if verified_type else (explicit_category(r["name"]) or explicit_category(r["supplier_hint"] or ""))
             if corrected and corrected != r["category"]:
@@ -4933,7 +5114,10 @@ def build_catalog(rows):
             "color_photos": cp,
             "photo_url": f"/api/img/{r['id']}",
         })
-        if supplier and not r["title"]:
+        if on and section == "Обувь":
+            data[-1].update(brand="On", _manual=None, _title=on, _display=on,
+                            _key=("Обувь", "on-model", on.casefold()))
+        elif supplier and not r["title"]:
             raw = " ".join([source_name, hint, desc])
             display = card_name(raw, r["category"])
             if shoe:
@@ -4945,7 +5129,7 @@ def build_catalog(rows):
             measures = measurements(r["description"]) or measurements(r["name"])
             data[-1]["_display"] = display
             data[-1]["description"] = display + (f" · Замеры: {measures}" if measures else "")
-    merge_same_names([x for x in data if not x.get("_supplier") and not x["_manual"]])
+    merge_same_names([x for x in data if not x.get("_supplier") and not x["_manual"] and not x.get("_display")])
     for item in data:
         if source := item.pop("_supplier", False):
             item["_key"] = supplier_group(item["category"], item["name"], item["brand"],
