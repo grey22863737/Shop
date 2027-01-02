@@ -383,7 +383,7 @@ ALIASES = {
     "offwhite": "Off-White", "newbalance": "New Balance", "blcg": "Balenciaga",
     "balenciaga": "Balenciaga", "nike": "Nike", "adidas": "Adidas",
     "louisvuitton": "Louis Vuitton", "stoneisland": "Stone Island",
-    "thenorthface": "The North Face", "ralphlauren": "Ralph Lauren",
+    "moncler": "Moncler", "thenorthface": "The North Face", "ralphlauren": "Ralph Lauren",
 }
 MASKED = re.compile(r"克罗心|(?<![a-z0-9])(?:" + "|".join(
     r"[\s.*_/-]*".join(k) for k in sorted(ALIASES, key=len, reverse=True)
@@ -570,7 +570,7 @@ SUPPLIER_MASKS = {
     "B TT A V N TA": "Bottega Veneta", "BR N L O C CI L I": "Brunello Cucinelli",
     "C LI E": "Celine", "C A H": "Coach", "C A E": "Chanel", "CO M A": "Columbia",
     "C TZ": "Corteiz", "C S BL C": "Casablanca", "C L IN K E N": "Calvin Klein",
-    "C N A G E": "Canada Goose", "D E E": "Diesel", "D Q R D2": "Dsquared2",
+    "C N A G EE": "Canada Goose", "C N A G E": "Canada Goose", "D E E": "Diesel", "D Q R D2": "Dsquared2",
     "D LC GA B A": "Dolce & Gabbana", "E P R A M N": "Emporio Armani",
     "GI EN H": "Givenchy", "H R E": "Hermes", "H G B S": "Hugo Boss",
     "H M N MA E": "Human Made", "LE IS": "Levi's", "L UL M N": "Lululemon",
@@ -606,6 +606,12 @@ ARTICLE_MASK = re.compile(
 @lru_cache(maxsize=8192)
 def supplier_label(value):
     text = WEAR_NOTE.sub(" ", value or "").replace("🔥", " ").replace("\ufe0f", "")
+    text = re.sub(r"(?i)монклер|蒙口|盟可睐|蒙克莱", " Moncler ", text)
+    text = re.sub(r"羽绒服|羽絨服", " Down Jacket ", text)
+    text = re.sub(r"夹克|夾克|冲锋衣", " Jacket ", text)
+    text = re.sub(r"(?i)\bdown[ -]coat\b", "Down Jacket", text)
+    if JACKET_RE.search(text):
+        text = re.sub(r"(?i)\b(?:m[ ._-]*c[ ._-]*l[ ._-]*r|moncl[e*]r|m[o*]ncl[e*]r|moncl(?:er)?[®™])\b", "Moncler", text)
     # Glued garment types and supplier style numbers should still tokenize.
     text = re.sub(r"\b(CAP|SHIRT|HOODIE|SWEATER|JACKET|SHORTS|PANTS|SOCKS)(?=\d{8}\b)", r"\1 ", text)
     text = re.sub(r"\bKLATTERMUSEN\b", "Klättermusen", text, flags=re.I)
@@ -677,12 +683,55 @@ def supplier_labels(row):
     return expanded, expanded_hint, desc
 
 
+JACKET_FAMILIES = {
+    "Moncler": ("Maya 70", "Maya", "Mayaf", "Montbeliard", "Montgenevre", "Montcla", "Montclar",
+                "Maire", "Cardere", "Bady", "Badyfur", "Acorus", "Grimpeurs", "Cluny", "Amiot"),
+    "The North Face": ("1996 Retro Nuptse", "1996 Nuptse", "Nuptse", "Baltoro", "Himalayan", "McMurdo"),
+    "Arc'teryx": ("Alpha SV", "Alpha AR", "Beta AR", "Beta SL", "Beta LT", "Beta", "Cerium LT",
+                  "Cerium", "Macai", "Solano", "Thorium", "Atom LT", "Atom", "Rush", "Sabre"),
+    "Canada Goose": ("Expedition", "Chilliwack", "Wyndham", "Langford", "Macmillan", "Crofton"),
+    "Patagonia": ("Nano Puff", "Down Sweater", "Torrentshell"),
+}
+JACKET_MODELS = {b: re.compile(r"\b(?:" + "|".join(m.replace(" ",r"[ -]+") for m in models) + r")\b", re.I)
+                 for b, models in JACKET_FAMILIES.items()}
+
+
+def jacket_info(labels):
+    source, hint, desc = labels
+    text = " ".join(labels)
+    brand = next((brand_of(v) for v in labels if brand_of(v)), "")
+    if not brand:
+        if re.search(r"\bnuptse\b", text, re.I):
+            brand = "The North Face"
+        elif re.search(r"\b(?:cerium|macai|solano|alpha sv|beta (?:ar|sl|lt))\b|\b(?:TZ|SJ) batch (?:rush|sabre|beta) jacket\b", text, re.I):
+            brand = "Arc'teryx"
+        elif re.search(r"\b(?:montbeliard|montgenevre|montcla|mayaf|maya 70)\b", text, re.I):
+            brand = "Moncler"
+    model = ""
+    if brand in JACKET_MODELS and (match := JACKET_MODELS[brand].search(text)):
+        key = re.sub(r"[ -]+", " ", match[0]).casefold()
+        model = next(m for m in JACKET_FAMILIES[brand] if m.casefold() == key)
+    if not model:
+        marked = re.search(r"(?i)\b(?:model|модель)\s*[:：]\s*([A-Za-z0-9-]{2,25})\b", text)
+        if marked and not brand_of(marked[1]) and not JACKET_RE.search(marked[1]):
+            model = marked[1]
+    kind = next((label for pattern,label in (
+        (r"\b(?:down|puffer|пуховик\w*)\b","Down Jacket / Пуховик"),
+        (r"\b(?:parka|парка)\b","Parka / Парка"),
+        (r"\b(?:bomber|бомбер\w*)\b","Bomber / Бомбер"),
+        (r"\b(?:windbreaker|ветровк\w*)\b","Windbreaker / Ветровка"))
+        if re.search(pattern,text,re.I)), "Jacket / Куртка")
+    return brand, " ".join(filter(None,(brand, model, kind)))
+
+
 def order_item_name(row, resolved=None):
     row, model = resolved if resolved is not None else resolved_product(row)
     if model:
         return model
     if is_tracksuit(row) and not row.get("title"):
         return suit_name(row)
+    if not row["title"] and row["source"] == "yupoo" and storefront_section(row) == "Куртки":
+        return jacket_info(supplier_labels(row))[1]
     if row.get("_photo_brand"):
         return card_name(" ".join(supplier_labels(row)), row["category"])
     if row["title"]:
@@ -3058,6 +3107,28 @@ async def auto_command(message: types.Message):
                          "/autofix off — скрыть автоисправления, /autofix on — возобновить.")
 
 
+def jacket_report(body):
+    items = json.loads(gzip.decompress(body))["items"]
+    jackets = [p for p in items if p["category"] == "Куртки"]
+    moncler = [p for p in jackets if p["brand"] == "Moncler"]
+    missing = sum(not p["brand"] for p in jackets)
+    summary = f"Карточек в разделе «Куртки» — {len(jackets)}, Moncler — {len(moncler)}, без бренда — {missing}."
+    lines = [f"№{p['id']} · {p['name']} · {p.get('search', '')}" for p in
+             sorted(jackets, key=lambda p: (p["brand"] != "Moncler", bool(p["brand"])))]
+    return summary, "\n".join(lines).encode()
+
+
+@dp.message_handler(commands=["jackets_check"], state="*")
+async def check_jackets(message: types.Message):
+    if message.chat.type != "private" or not is_admin(message.from_user):
+        return
+    bodies = await get_catalog_bodies()
+    summary, report = await asyncio.get_running_loop().run_in_executor(None, jacket_report, bodies[False])
+    if not report:
+        return await message.answer(summary)
+    await message.answer_document(InputFile(io.BytesIO(report), filename="jackets.txt"), caption=summary)
+
+
 @dp.message_handler(commands=["catalog_check"], state="*")
 async def check_catalog_names(message: types.Message):
     if message.chat.type != "private" or not is_admin(message.from_user):
@@ -4530,6 +4601,9 @@ async def sync_existing(url, message, sub, session=None):
                 kind = card_type(raw) or card_type(source) or card_type(old)
                 model = next((m for v in labels if (m := label_model(v))), None)
                 hint = model or " ".join(filter(None, [brand, kind[1] if kind else ""]))
+                if not model and any(JACKET_RE.search(v) for v in labels):
+                    jacket_brand, jacket_name = jacket_info(tuple(labels))
+                    hint = jacket_name if jacket_brand else (old or hint)
                 desc = r["description"]
                 if len(pairs) == 1 and not measurements(desc):
                     dims = measurements(album_description("", title, html))
@@ -6036,7 +6110,18 @@ def storefront_section(row):
         return category
     if is_tracksuit(row):
         return "Верхняя одежда"
-    if JACKET_RE.search(row["name"] or "") or JACKET_RE.search(row["title"] or ""):
+    if category not in ("Обувь", "Шлёпанцы", "Аксессуары"):
+        label = row["title"] or supplier_label(row["name"])
+        if re.search(r"\b(?:vests?|жилет\w*)\b", label, re.I) and not re.search(r"\bjackets?\b", label, re.I):
+            return category
+        if not card_type(label):
+            combined = label + " " + (row["supplier_hint"] or "")
+            if (JACKET_MODELS["Moncler"].search(combined) and brand_of(combined) == "Moncler"
+                    and not re.search(r"\b(?:vests?|жилет\w*|trailgrip|shoes|sneakers)\b", combined, re.I)):
+                return "Куртки"
+    if (JACKET_RE.search(row["title"] or "") or JACKET_RE.search(row["name"] or "")
+            or (row["source"] == "yupoo" and JACKET_RE.search(supplier_label(row["name"])))
+            or (not card_type(row["name"] or "") and JACKET_RE.search(row["supplier_hint"] or ""))):
         return "Куртки"
     if category in SPECIAL_SECTIONS:
         return category
@@ -6136,7 +6221,10 @@ def build_catalog(rows):
         elif supplier and not r["title"]:
             raw = " ".join([source_name, hint, desc])
             display = card_name(raw, r["category"])
-            if shoe:
+            if section == "Куртки":
+                brand, display = jacket_info((source_name, hint, desc))
+                data[-1].update(brand=brand, _title=display)
+            elif shoe:
                 display = shoe + " / " + (card_type(raw) or ("", "", "Кроссовки"))[2]
                 if raw_brand and raw_brand.lower() not in shoe.lower():
                     display = raw_brand + " " + display
@@ -6155,6 +6243,8 @@ def build_catalog(rows):
             item["_key"] = supplier_group(item["category"], item["name"], item["brand"],
                                            item["_display"], item["_key"], source, item["price_mdl"])
         if item["_key"]:
+            if item["category"] == "Куртки":
+                item["_key"] = (item.get("_display"), item["_key"])
             item["_key"] = (item["category"], item["_key"])
     data = group_variants(data)
     total = sum(len(x["ids"]) for x in data)
