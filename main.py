@@ -4041,6 +4041,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   <div class="total-count" id="totalCount">Загружаем каталог…</div>
   <div class="cats" id="catsBar"></div>
   <div class="cats" id="filtersBar"></div>
+  <select hidden id="photoFilter" class="input" aria-label="Количество фото в карточке" style="display:none;margin:0 14px 10px;width:calc(100% - 28px)" onchange="changePhotoFilter()"></select>
   <select id="brandFilter" class="input" aria-label="Бренд" style="margin:0 14px 12px;width:calc(100% - 28px)" onchange="visibleCount=30;renderGrid()"></select>
   <div class="bulk-toolbar" id="bulkToolbar"><b id="bulkCount">Выбрано: 0</b><button class="btn-ghost" onclick="bulkDelete()">Удалить</button><select id="bulkCategory"><option value="">Переместить в категорию…</option><option>Обувь</option><option>Шлёпанцы</option><option>Футболки</option><option>Кофты</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select><button class="btn-primary" onclick="bulkMove()">Переместить</button><button class="btn-ghost" onclick="selectAllFound()">Выбрать все найденные</button><input id="mergeName" class="input" placeholder="Общее название"><button class="btn-ghost" onclick="bulkMerge()">Объединить в карточку</button><button class="btn-ghost" onclick="clearBulkSelection()">Отмена</button></div>
   <div class="grid" id="productsGrid"></div>
@@ -4182,7 +4183,7 @@ let cart = JSON.parse(localStorage.getItem("shop_cart_v3") || "[]");
 let activeCat = "Все", searchQuery = "", currentProduct = null, selectedSize = null, selectedColor = null, checkoutStep = 1;
 let receiptBase64 = "", receiptMime = "", receiptName = "";
 let visibleCount = 30;
-let sortMode = '', onePhotoOnly = false, filteredList = [];
+let sortMode = '', filteredList = [];
 let favoriteIds = new Set();
 let selectedProductIds = new Set();
 let longPressTimer = null, longPressTriggered = false;
@@ -4232,6 +4233,7 @@ async function loadCatalog() {
     products = data.items || []; totalProducts = data.total || products.length;
     window.SHOP_IS_ADMIN = !!data.is_admin;
   }
+  setupPhotoFilter(data.photo_counts);
   const brands = document.getElementById("brandFilter"), prevBrand = brands.value;
   const names = [...new Set(products.map(p=>p.brand).filter(Boolean))].sort();
   brands.replaceChildren(new Option("Все бренды",""), ...names.map(n=>new Option(n,n)),new Option("Без бренда в описании","?"));
@@ -4300,8 +4302,9 @@ function renderGrid(append = false) {
   let list = activeCat === "Все" ? products : products.filter(p => p.category === activeCat);
   const brand = document.getElementById("brandFilter").value;
   if (brand) list = list.filter(p=>brand==="?" ? !p.brand : p.brand===brand);
-  if (onePhotoOnly) list = list.filter(p => photoCount(p) === 1);
-  if (searchQuery || brand || onePhotoOnly) {
+  const photos = isAdmin() && Number(document.getElementById('photoFilter').value);
+  if (photos) list = list.filter(p => p.adminPhotos === photos);
+  if (searchQuery || brand || photos) {
     const tokens = searchQuery.split(/\s+/).filter(Boolean);
     list = list.filter(p => {
       p._hay ??= normalizeSearch([p.brand,p.name,p.category,p.colors,p.description,p.search].join(" "));
@@ -4362,10 +4365,32 @@ function renderFilters() {
   const chip = (on, click, text) => `<button class="cat-pill ${on?'active':''}" onclick="${click}">${text}</button>`;
   document.getElementById('filtersBar').innerHTML =
     chip(sortMode==='new', "setSort('new')", 'Новинки') + chip(sortMode==='cheap', "setSort('cheap')", 'Сначала дешевле') +
-    chip(sortMode==='expensive', "setSort('expensive')", 'Сначала дороже') + chip(onePhotoOnly, 'toggleOnePhoto()', 'С одним фото');
+    chip(sortMode==='expensive', "setSort('expensive')", 'Сначала дороже');
 }
 function setSort(m) { sortMode = sortMode === m ? '' : m; visibleCount = 30; renderGrid(); }
-function toggleOnePhoto() { onePhotoOnly = !onePhotoOnly; visibleCount = 30; renderGrid(); }
+function setupPhotoFilter(counts) {
+  const el = document.getElementById('photoFilter');
+  const previous = el.value;
+  el.hidden = true;
+  el.style.display = 'none';
+  el.replaceChildren();
+  if (!isAdmin() || !Array.isArray(counts) || counts.length !== products.length) return;
+  products.forEach((p,i) => { p.adminPhotos = counts[i]; });
+  const values = [...new Set(counts)].sort((a,b) => a-b);
+  el.add(new Option('Количество фото · Любое', ''));
+  for (const n of values) el.add(new Option(n + ' фото', String(n)));
+  if (previous && !values.includes(Number(previous))) el.add(new Option(previous + ' фото', previous));
+  el.value = previous;
+  el.hidden = false;
+  el.style.display = 'block';
+}
+function changePhotoFilter() {
+  if (!isAdmin()) return;
+  selectedProductIds.clear();
+  updateBulkToolbar();
+  visibleCount = 30;
+  renderGrid();
+}
 function selectedIds() { return [...selectedProductIds].flatMap(i => { const p = findProduct(i); return p ? idsOf(p) : [i]; }); }
 function selectAllFound() { filteredList.forEach(p => selectedProductIds.add(p.id)); updateBulkToolbar(); renderGrid(); }
 async function bulkMerge() {
@@ -4409,7 +4434,7 @@ document.addEventListener('touchmove', e => {
 }, {passive: false});
 document.addEventListener('touchend', stopDrag);
 document.addEventListener('touchcancel', stopDrag);
-function photoCount(p) { return Object.values(p.color_photos || {})[0]?.length || p.n || 1; }
+function photoCount(p) { return (isAdmin() && p.adminPhotos) || Object.values(p.color_photos || {})[0]?.length || p.n || 1; }
 async function adminPost(path, body) {
   const u = tg.initDataUnsafe?.user || {};
   try {
@@ -4538,7 +4563,7 @@ async function openProduct(id) {
       p.color_photos = await r.json();
       p.n = Object.values(p.color_photos)[0]?.length || 1;
       const badge = document.querySelector('[data-count-for="'+p.id+'"]');
-      if (badge) badge.textContent = '📷 ' + p.n;
+      if (badge) badge.textContent = '📷 ' + photoCount(p);
     }
     catch (e) { tg.showAlert('Не удалось загрузить фото, попробуйте ещё раз'); return; }
   }
@@ -5056,6 +5081,21 @@ def storefront_section(row):
     return category
 
 
+def gallery_count(item, groups, covers):
+    keys = set()
+    for urls in groups.values():
+        for url in urls:
+            if not isinstance(url, str) or url.startswith("/api/img/"):
+                continue
+            key = photo_key(url.strip())
+            if key:
+                keys.add(key)
+    for pid in item["ids"]:
+        if covers.get(pid):
+            keys.add(covers[pid])
+    return len(keys) or 1
+
+
 def build_catalog(rows):
     data = []
     for r in rows:
@@ -5139,16 +5179,24 @@ def build_catalog(rows):
     data = group_variants(data)
     total = sum(len(x["ids"]) for x in data)
     photos = {}
+    counts = []
+    cover_keys = {r["id"]: photo_key(r["photo_url"]) if r["photo_url"] else
+                  ("tg:" + r["photo_id"] if r["photo_id"] and r["photo_id"] != DEFAULT_PHOTO_ID else "")
+                  for r in rows}
     for x in data:
         cp = x.pop("color_photos", None) or {}
         cp = {k:v for k,v in cp.items() if v}
         if cp:
             x["colors"] = ",".join(cp)
         x["n"] = len(next(iter(cp.values()), [])) or 1
+        counts.append(gallery_count(x, cp, cover_keys))
         photos[x["id"]] = json.dumps(cp)
     payload = json.dumps({"items": data, "total": total}, ensure_ascii=False, separators=(",", ":")).encode()[:-1]
-    bodies = {admin: gzip.compress(payload + b',"is_admin":' + flag + b'}', 3, mtime=0)
-              for admin, flag in ((False, b"false"), (True, b"true"))}
+    counts_json = json.dumps(counts, separators=(",", ":")).encode()
+    bodies = {
+        False: gzip.compress(payload + b',"is_admin":false}', 3, mtime=0),
+        True: gzip.compress(payload + b',"is_admin":true,"photo_counts":' + counts_json + b'}', 3, mtime=0),
+    }
     bodies["covers"] = {r["id"]: r["photo_url"] for r in rows if r["photo_url"]}
     bodies["auto_covers"] = {r["id"] for r in rows if r["source"] == "yupoo"
                              and not r.get("photos_manual") and r["id"] in photos}
