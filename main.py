@@ -551,8 +551,9 @@ def supplier_labels(row):
     return expanded, expanded_hint, desc
 
 
-def order_item_name(row):
-    if row["source"] == "yupoo" and (model := on_card_model(row)):
+def order_item_name(row, resolved=None):
+    row, model = resolved if resolved is not None else resolved_product(row)
+    if model:
         return model
     if row["title"]:
         return row["title"]
@@ -615,7 +616,7 @@ def explicit_category(title: str):
     kind = card_type(t)
     if kind:
         return kind[0]
-    shoes = bool(re.search(SIZE_RANGE_RE, t) or shoe_model(t))
+    shoes = bool(re.search(SIZE_RANGE_RE, t) or label_model(t))
     if re.search(r"\bsocks?\b|носк|袜", t) and not shoes:
         return "Нижняя одежда"
     if re.search(TYPE_TOP_RE, t):
@@ -880,6 +881,139 @@ EXTRA_COLORS = (r"\b(?:wheat|volt|university|royal|bred|chicago|panda|triple|met
                 r"camo|denim|off[- ]white(?=\s*$)|men'?s?|women'?s?|unisex|new|version|sneakers?|shoes?|size)\b")
 
 
+# Match model families before the older broad rules. Keep real versions separate.
+FAMILY_RULES = tuple((re.compile(r"(?<![a-z0-9])(?:" + pattern + r")(?![a-z0-9])", re.I), label)
+    for pattern, label in (
+    (r"xt[ -]?6(?:[ -]?(expanse|adv|gtx|gore[ -]?tex|mindful|ft))?", "Salomon XT-6"),
+    (r"xt[ -]?4(?:[ -]?(og|adv|gtx))?", "Salomon XT-4"),
+    (r"xt[ -]?quest(?:[ -]?(2|adv))?", "Salomon XT-Quest"),
+    (r"xt[ -]?pathway(?:[ -]?(2))?", "Salomon XT-Pathway"),
+    (r"acs[ -]?(pro|plus)", "Salomon ACS"),
+    (r"xa[ -]?pro[ -]?3d(?:[ -]?(v[89]))?", "Salomon XA Pro 3D"),
+    (r"speed[ -]?cross(?:[ -]?([1-6]))?", "Salomon Speedcross"),
+    (r"(?:maison margiela|mm6|margiela)[ -]+(?:replica|gats?)", "Maison Margiela GAT"),
+    (r"(?:lv|louis vuitton)[ -]+trainer(?:[ -]?(maxi|2))?", "Louis Vuitton Trainer"),
+    (r"gel[ -]?nimbus[ -]?(\d{1,2})", "Asics Gel-Nimbus"),
+    (r"(?:zoom[ -]?)?pegasus[ -]?(\d{1,2})", "Nike Pegasus"),
+    (r"(?:salomon[ -]+)?xt[ -]?slate", "Salomon XT-Slate"),
+    (r"xt[ -]?pu\.?re", "Salomon XT-PU.RE"),
+    (r"gats?|german army trainers?|德训鞋?", "Maison Margiela GAT"),
+    (r"super[ -]?star(?:[ -]?(82|ii|2|adv))?", "Adidas Superstar"),
+    (r"samba(?:[ -]?(og|adv|xlg|lt))?", "Adidas Samba"),
+    (r"gazelle(?:[ -]?(indoor|bold))?", "Adidas Gazelle"),
+    (r"campus[ -]?(00s|80s)", "Adidas Campus"),
+    (r"stan[ -]?smith", "Adidas Stan Smith"),
+    (r"handball[ -]?spezial", "Adidas Handball Spezial"),
+    (r"(?:zoom[ -]?)?vomero(?:[ -]?(5|18|plus))?", "Nike Vomero"),
+    (r"gel[ -]?kayano[ -]?(\d{1,2})", "Asics Gel-Kayano"),
+    (r"gel[ -]?nyc", "Asics Gel-NYC"),
+    (r"gel[ -]?1130", "Asics Gel-1130"),
+    (r"gel[ -]?kahana[ -]?(\d)", "Asics Gel-Kahana"),
+    (r"nb[ -]?(9060|1906[radl]?|2002r?|530|550|574|740|99[0-3](?:v\d)?)", "New Balance"),
+))
+BAL_FAMILIES = re.compile(r"\b(runner|track|triple[ -]?s|3xl|10xl|cargo|defender|bouncer|reptile|paris sneaker|circuit|stapler|tyrex|hike sneaker|speed trainer|6xl|hype)(?:[ -]?(2(?:\.0)?|led|v2))?\b", re.I)
+
+
+@lru_cache(maxsize=32768)
+def family_model(label):
+    value = supplier_label(label).replace("_", " ")
+    value = re.sub(r"[‐‑–—]", "-", value)
+    value = value.replace("德训鞋", " GAT ").replace("德训", " GAT ")
+    if re.search(r"[\u4e00-\u9fff]", value):
+        value = translate_terms(value)
+    if re.search(r"\b(?:balenciaga|blcg|bale|巴黎世家)\b", value, re.I):
+        if re.search(r"\brunning\b(?!\s+shoes?\b)", value, re.I) and not BAL_FAMILIES.search(value):
+            return "Balenciaga Runner"
+        if m := BAL_FAMILIES.search(value):
+            line = re.sub(r"[ -]", "", m[1].lower())
+            line = {"triples":"Triple S", "3xl":"3XL", "10xl":"10XL", "6xl":"6XL",
+                    "tyrex":"Tyrex"}.get(line, m[1].title())
+            version = (m[2] or "").upper()
+            return ("Balenciaga " + line + " " + version).strip()
+    for pattern, model in FAMILY_RULES:
+        if m := pattern.search(value):
+            suffix = (m[1] or "").upper() if m.groups() else ""
+            if suffix in ("GORETEX", "GORE-TEX", "GORE TEX"):
+                suffix = "GTX"
+            if suffix == "2002":
+                suffix = "2002R"
+            return (model + " " + suffix).strip()
+    return shoe_model(value)
+
+
+@lru_cache(maxsize=32768)
+def label_model(label):
+    if not label:
+        return None
+    kind = card_type(label)
+    if kind and kind[1] != "Sneakers":
+        return None
+    if re.search(TYPE_TOP_RE + "|" + TYPE_LOWER_RE + "|" + TYPE_ACC_RE, label, re.I):
+        return None
+    return family_model(label)
+
+
+def source_shoe_name(name, brand):
+    """Keep unfamiliar named models, without promoting stock codes or generic labels."""
+    if not brand or re.search(r"(?i)https?://|whatsapp|telegram|@|yupoo", name):
+        return None
+    core = CARD_BRAND.sub(" ", base_model(model_name(name)))
+    core = re.sub(r"\b(?:sneakers?|shoes?|trainers?|footwear|unisex|running|casual|sports?|"
+                  r"basketball|leather|skate|athletic|canvas|new|version|style|men|women|"
+                  r"batch|product|clothing|originals?|size|model|colour|color|sku|item|"
+                  r"low|mid|high|classic|logo|basic|outdoor|fashion|mesh|quality)\b", " ", core, flags=re.I)
+    core = re.sub(r"\b(?:p?\d{3,}|[a-z]*\d{5,}[a-z]*)\b", " ", core, flags=re.I)
+    core = " ".join(core.strip(" -_/,#.").split())
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .-]{1,40}", core)
+            or not re.search(r"[A-Za-z]{3}", core) or len(core.split()) > 4):
+        return None
+    height = re.search(r"\b(low|mid|high)\b", name, re.I)
+    return f"{brand} {core}" + (" " + height[1].title() if height else "")
+
+
+def resolved_product(row):
+    """Share evidence and category between the shop and new orders. Never edit stored rows."""
+    if row["source"] != "yupoo" or row["album_id"] == "hoodie_main":
+        return row, None
+    title = (row["title"] or "").strip()
+    generic = re.fullmatch(r"(?:Footwear|Sneakers|Shoes|Tops)\s*/\s*(?:Обувь|Кроссовки|Верхняя одежда)|On Cloud",
+                           CARD_BRAND.sub("", title).strip(), re.I)
+    name, hint, desc = supplier_labels(row)
+    fields = [name, hint, desc]
+    if title and not generic:
+        fields = [title]
+    kind = next((k for v in fields[:2] if (k := card_type(v or ""))), None)
+    model = None
+    sneaker = (not kind or kind[1] == "Sneakers") and not re.search(
+        TYPE_TOP_RE + "|" + TYPE_LOWER_RE + "|" + TYPE_ACC_RE, fields[0], re.I)
+    brand = ""
+    if sneaker:
+        brand = next((b for v in [title, *fields] if (b := brand_of(v))), "")
+        for field in fields:
+            if not field:
+                continue
+            model = label_model(field)
+            if not model and brand and not brand_of(field):
+                model = label_model(brand + " " + field)
+            if model:
+                break
+    category = row["category"]
+    if not row.get("category_manual") and category not in SPECIAL_SECTIONS and (not title or generic or kind or model):
+        category = "Обувь" if model else (explicit_category(fields[0]) or
+                    (explicit_category(hint) if len(fields) > 1 else None) or category)
+    if (not model and sneaker and category == "Обувь" and (not title or generic)
+            and not row.get("category_manual") and explicit_category(name) in (None, "Обувь")):
+        model = source_shoe_name(name, brand)
+    if category != row["category"] or (generic and model and category == "Обувь"):
+        row = dict(row, category=category, title=None if generic and model else row["title"])
+    if category == "Обувь" and row.get("sizes") and not row.get("category_manual"):
+        if re.search(SIZE_RANGE_RE, name) and not re.search(r"\b(?:3[5-9]|4[0-8])\b", row["sizes"]):
+            row = dict(row, sizes=parse_sizes_from_title(name, category))
+    if category != "Обувь" or (title and not generic and not on_model(title)):
+        model = None
+    return row, model
+
+
 def shoe_core(name: str) -> str:
     """Ключ модели: без цветов, артикулов, номеров поставщика и общих слов."""
     t = base_model(model_name(name)).lower()
@@ -1043,6 +1177,8 @@ def parse_price_sizes_cat(title: str, aid: str = ""):
     cat = explicit_category(title) or guess_category(title)
     sizes = parse_sizes_from_title(title, cat)
     clean_name = public_name(clean_yupoo_title(title))
+    if cat == "Обувь" and (model := label_model(title)) and not label_model(clean_name):
+        clean_name = model + " " + clean_name
     latin_name = re.sub(r"[^A-Za-zéÉçÇ'0-9\s\-_/&+()\[\].,:#]+", " ", clean_name)
     latin_name = re.sub(r"\s+", " ", latin_name).strip()
     if len(latin_name) < 3 and latin_name not in BRAND_CODES:
@@ -2087,7 +2223,7 @@ def unresolved_labels(rows):
         source, hint, desc = supplier_labels(row)
         if any(brand_of(v) for v in (row["title"], source, hint, desc)):
             continue
-        if row["category"] == "Обувь" and brand_of(shoe_model(english_name(model_name(source), row["category"], row["id"]))):
+        if resolved_product(row)[1]:
             continue
         # Keep original letter fragments, even single letters. Do not export descriptions or links.
         original = row["title"] or row["name"] or ""
@@ -2113,7 +2249,7 @@ async def mask_report(message: types.Message):
             hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
         while True:
             async with pool.acquire() as con:
-                rows = await con.fetch(f"""SELECT id,name,title,category,description,album_id,source,{hint}
+                rows = await con.fetch(f"""SELECT id,name,title,category,category_manual,description,album_id,source,{hint}
                     FROM products WHERE id>$1 AND active=1 AND source='yupoo'
                     AND album_id IS DISTINCT FROM 'hoodie_main' ORDER BY id LIMIT 500""", last)
             if not rows:
@@ -2135,6 +2271,52 @@ async def mask_report(message: types.Message):
             lines.append(f"{count} — {key} — " + " | ".join(examples))
         await message.answer_document(InputFile(io.BytesIO("\n".join(lines).encode()), filename="masks.txt"),
                                       caption=summary)
+
+
+def review_page(rows):
+    items = json.loads(gzip.decompress(build_catalog(rows)[False]))["items"]
+    by_id = {pid: item for item in items for pid in item["ids"]}
+    issues = []
+    for row in rows:
+        item = by_id.get(row["id"])
+        if not item:
+            continue
+        label = item["name"]
+        if not item["brand"] or re.search(r"\b(?:Footwear|Tops|Bottoms|Accessories)\s*/", label, re.I) or (
+            item["category"] == "Обувь" and not label_model(label) and not row["title"]):
+            original = re.split(r"https?://|www\.|whatsapp|telegram|@", public_name(row["name"]), flags=re.I)[0]
+            issues.append(f"№{row['id']} · {item['category']} · {label[:90]} ← {original[:120]}")
+    return issues
+
+
+@dp.message_handler(commands=["catalog_check"], state="*")
+async def check_catalog_names(message: types.Message):
+    if message.chat.type != "private" or not is_admin(message.from_user):
+        return
+    if mask_report_lock.locked():
+        return await message.answer("Отчёт уже готовится.")
+    async with mask_report_lock:
+        await message.answer("Проверяю названия активных товаров Yupoo. Фото не загружаю.")
+        last = total = 0
+        issues = []
+        async with pool.acquire() as con:
+            hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
+        while True:
+            async with pool.acquire() as con:
+                rows = await con.fetch(f"""SELECT id,category_manual,category,name,description,price,price_cny,
+                    sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,{hint}
+                    FROM products WHERE active=1 AND source='yupoo' AND id>$1
+                    AND album_id IS DISTINCT FROM 'hoodie_main' ORDER BY id LIMIT 300""", last)
+            if not rows:
+                break
+            last = rows[-1]["id"]
+            total += len(rows)
+            issues.extend(await asyncio.get_running_loop().run_in_executor(None, review_page, rows))
+        summary = f"Проверено товаров Yupoo: {total}. На витрине без бренда, с общим названием или нераспознанной моделью обуви: {len(issues)}."
+        if not issues:
+            return await message.answer(summary)
+        report = io.BytesIO("\n".join(issues).encode())
+        await message.answer_document(InputFile(report, filename="catalog_check.txt"), caption=summary)
 
 
 @dp.message_handler(commands=["names"], state="*")
@@ -2699,7 +2881,11 @@ async def extend_imported_card(con, aid, photos, model):
     if len(rows) != 1 or row["album_id"] != key or not row["active"]:
         return "kept"
     groups = photo_groups(row)
+    hint = model if model and not any(label_model(row[k]) for k in ("name","supplier_hint","title")) else None
     if row["photos_manual"] or len(groups) > 1:
+        if hint and not row["title"]:
+            await con.execute("UPDATE products SET supplier_hint=$2 WHERE id=$1", row["id"], hint)
+            return "updated"
         return "kept"
     saved = next(iter(groups.values()), [])
     if not saved and row["photo_url"]:
@@ -2708,7 +2894,6 @@ async def extend_imported_card(con, aid, photos, model):
     if seen and seen.isdisjoint(map(photo_key, photos)):
         return "kept"
     fresh = missing_gallery_photos(photos, seen, len(saved))
-    hint = model if model and not on_card_model(row) else None
     if not fresh and not hint:
         return "kept"
     groups[next(iter(groups), "Стандарт")] = saved + fresh
@@ -2727,9 +2912,11 @@ async def import_album(alb: dict, sub: str, category_hint: str = "", strict: boo
     else:
         alb_html, photos = fetched
     page_title = unescape(extract_album_page_info(alb_html, aid, sub, title_only=True)[0])
-    model = on_model(alb_title) or on_model(page_title)
-    if model and not on_model(alb_title):
-        alb_title = (alb_title + " " + page_title).strip()
+    model = label_model(alb_title)
+    if not model and explicit_category(alb_title) in (None, "Обувь"):
+        model = label_model(page_title)
+    if model and not label_model(alb_title):
+        alb_title = (alb_title + " " + model).strip() if alb_title else page_title
     if supplier_page_issue(alb_html, album=True) or supplier_page_issue(f"<title>{escape(alb_title)}</title>", album=True):
         return "error"
     if fetched is None:
@@ -2752,7 +2939,7 @@ async def import_album(alb: dict, sub: str, category_hint: str = "", strict: boo
     if model:
         cat = "Обувь"
         sizes = parse_sizes_from_title(alb_title, cat)
-        if not on_model(clean_name):
+        if not label_model(clean_name):
             clean_name = (model + " " + clean_name)[:120]
     if not explicit_category(alb_title) and cat == "Верхняя одежда" and category_hint in CATEGORIES and category_hint != "Верхняя одежда":
         cat = category_hint
@@ -3572,7 +3759,8 @@ async def sync_existing(url, message, sub, session=None):
                 if ocr and not brand and not r["title"]:
                     brand = await read_brand(own)
                 kind = card_type(raw) or card_type(source) or card_type(old)
-                hint = " ".join(filter(None, [brand, kind[1] if kind else ""]))
+                model = next((m for v in labels if (m := label_model(v))), None)
+                hint = model or " ".join(filter(None, [brand, kind[1] if kind else ""]))
                 desc = r["description"]
                 if len(pairs) == 1 and not measurements(desc):
                     dims = measurements(album_description("", title, html))
@@ -5038,6 +5226,8 @@ def supplier_group(category, name, brand, display, fallback, source="", price=No
     model = shoe_model(name) if category == "Обувь" else None
     if model:
         return (category, brand, "shoe", model.casefold())
+    if category == "Обувь" and (not shoe_core(name) or not name_key(category, base_model(name))):
+        return None
     kind = card_type(name) or card_type(display)
     core = re.sub(COLOR_RE, " ", name, flags=re.I)
     core = CARD_PATTERN.sub(" ", CARD_BRAND.sub(" ", core))
@@ -5107,17 +5297,10 @@ def build_catalog(rows):
         has_photo = bool((r["photo_url"] and str(r["photo_url"]).startswith("http")) or (r["photo_id"] and r["photo_id"] != DEFAULT_PHOTO_ID) or any(v for arr in cp_check.values() if isinstance(arr, list) for v in arr))
         if not has_photo:
             continue
+        r, model = resolved_product(r)
         pb = product_bundle(r)
         cp = cp_check if isinstance(cp_check, dict) else {}
         supplier = r["source"] == "yupoo" and r["album_id"] != "hoodie_main"
-        on = on_card_model(r) if supplier else None
-        if on and not r["category_manual"]:
-            r = dict(r, category="Обувь")
-        elif supplier and not r["category_manual"] and r["category"] not in SPECIAL_SECTIONS:
-            verified_type = card_type(r["title"] or "")
-            corrected = verified_type[0] if verified_type else (explicit_category(r["name"]) or explicit_category(r["supplier_hint"] or ""))
-            if corrected and corrected != r["category"]:
-                r = dict(r, category=corrected)
         source_name, hint, desc = supplier_labels(r) if supplier else (r["name"],r["supplier_hint"],r["description"])
         name = model_name(source_name) if supplier else public_name(r["name"])
         name = english_name(name, r["category"], r["id"])
@@ -5154,9 +5337,13 @@ def build_catalog(rows):
             "color_photos": cp,
             "photo_url": f"/api/img/{r['id']}",
         })
-        if on and section == "Обувь":
-            data[-1].update(brand="On", _manual=None, _title=on, _display=on,
-                            _key=("Обувь", "on-model", on.casefold()))
+        if model and section == "Обувь":
+            brand = "On" if model.startswith("On Cloud") else brand_of(model) or raw_brand
+            display = model if brand == "On" else model + " / Кроссовки"
+            measures = measurements(desc) or measurements(source_name)
+            data[-1].update(brand=brand, _manual=None, _title=model, _display=display,
+                            description=display + (f" · Замеры: {measures}" if measures else ""),
+                            _key=("shoe-model", brand, model.casefold()))
         elif supplier and not r["title"]:
             raw = " ".join([source_name, hint, desc])
             display = card_name(raw, r["category"])
@@ -5608,10 +5795,11 @@ async def handle_checkout_api(request):
         for it in data.get("items") or []:
             pid = int(it.get("product_id") or 0)
             size, color = (re.sub(r"[<>\"'`&]", "", str(it.get(k, ""))).strip()[:30] for k in ("size", "color"))
-            p = await con.fetchrow(f"SELECT id,category,name,description,price,price_cny,source,album_id,photo_url,title,fixed_eur,{hint} FROM products WHERE id=$1 AND active=1", pid)
+            p = await con.fetchrow(f"SELECT id,category_manual,category,name,description,price,price_cny,source,album_id,photo_url,title,fixed_eur,{hint} FROM products WHERE id=$1 AND active=1", pid)
             if p and size and color:
+                p, model = resolved_product(p)
                 pb = product_bundle(p)
-                valid_items.append({"product_id":p["id"],"name":order_item_name(p),"price":pb["price"],"price_mdl":pb["price_mdl"],"price_usd":pb["price_usd"],"price_eur":pb["price_eur"],"size":size,"color":color,"link":product_link(p["id"], color),"yupoo":yupoo_link(p["album_id"], p["photo_url"])})
+                valid_items.append({"product_id":p["id"],"name":order_item_name(p, (p, model)),"price":pb["price"],"price_mdl":pb["price_mdl"],"price_usd":pb["price_usd"],"price_eur":pb["price_eur"],"size":size,"color":color,"link":product_link(p["id"], color),"yupoo":yupoo_link(p["album_id"], p["photo_url"])})
                 total += pb["price"]
     if not valid_items:
         return web.json_response({"ok": False, "error": "Пустая корзина"}, status=400)
