@@ -396,7 +396,7 @@ def canonical_label(value):
 
 # Preserve the spelling used by the brand filter, including unusual capitalisation.
 EXTRA_BRANDS = {b.casefold(): b for b in (
-    "grounds",
+    "grounds", "X-Bionic", "Yamatomichi", "Nanamica", "UNDERMYCAR",
     "MLB", "Premiata", "Klättermusen", "Keen", "Vareallday", "Rough Play", "Mertra", "Rhude", "Enfants Riches Déprimés", "Enfants Riches Deprimes", "Numeris",
     "Altra", "Tumi", "ALYX 9SM", "Topologie", "Gramicci", "Nanga", "Umbro", "Outdoor Products",
     "Satoshi Nakamoto", "Grailz", "Junya Watanabe", "Paul & Shark", "Choooself",
@@ -612,6 +612,14 @@ def supplier_label(value):
     text = re.sub(r"(?i)\bdown[ -]coat\b", "Down Jacket", text)
     if JACKET_RE.search(text):
         text = re.sub(r"(?i)\b(?:m[ ._-]*c[ ._-]*l[ ._-]*r|moncl[e*]r|m[o*]ncl[e*]r|moncl(?:er)?[®™])\b", "Moncler", text)
+    text = re.sub(r"(?i)\bpaul\s*&\s*shark\b", "Paul & Shark", text)
+    text = re.sub(r"(?i)\bneighbohood\b", "Neighborhood", text)
+    text = re.sub(r"^(\d{2,4})(?=C RH RTT\b)", r"\1 ", text)
+    if re.match(r"^C\d{3}\b", text, re.I) and JACKET_RE.search(text) and not brand_of(text):
+        if re.search(r"\bmaicai\b", text, re.I):
+            text = "Arc'teryx " + re.sub(r"\bmaicai\b", "Macai", text, flags=re.I)
+        elif re.search(r"\bSV Jacket SV[78]\b", text, re.I):
+            text = "Arc'teryx Alpha SV " + text
     # Glued garment types and supplier style numbers should still tokenize.
     text = re.sub(r"\b(CAP|SHIRT|HOODIE|SWEATER|JACKET|SHORTS|PANTS|SOCKS)(?=\d{8}\b)", r"\1 ", text)
     text = re.sub(r"\bKLATTERMUSEN\b", "Klättermusen", text, flags=re.I)
@@ -721,6 +729,11 @@ def jacket_info(labels):
         (r"\b(?:bomber|бомбер\w*)\b","Bomber / Бомбер"),
         (r"\b(?:windbreaker|ветровк\w*)\b","Windbreaker / Ветровка"))
         if re.search(pattern,text,re.I)), "Jacket / Куртка")
+    if kind == "Jacket / Куртка":
+        if re.search(r"\bfleece\b", source, re.I):
+            kind = "Fleece Jacket / Флисовая куртка"
+        elif re.search(r"\bdenim\b", source, re.I):
+            kind = "Denim Jacket / Джинсовая куртка"
     return brand, " ".join(filter(None,(brand, model, kind)))
 
 
@@ -3118,11 +3131,73 @@ def jacket_report(body):
     return summary, "\n".join(lines).encode()
 
 
+jacket_export_lock = asyncio.Lock()
+
+
+def jacket_photos(body):
+    return [(pid, p["name"]) for p in json.loads(gzip.decompress(body))["items"]
+            if p["category"] == "Куртки" and not p["brand"] for pid in p["ids"]]
+
+
+def jacket_preview(data):
+    with Image.open(io.BytesIO(data)) as im:
+        if im.width * im.height > 12000000 or im.format not in ("JPEG", "WEBP", "PNG"):
+            raise ValueError("unsupported image")
+        im.draft("RGB", (720,720))
+        im.thumbnail((720,720))
+        buf = io.BytesIO()
+        im.convert("RGB").save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+
+async def export_jacket_photos(message, bodies):
+    import tempfile, zipfile
+    from aiohttp import ClientError
+    if jacket_export_lock.locked():
+        return await message.answer("Архив уже готовится.")
+    async with jacket_export_lock:
+        loop = asyncio.get_running_loop()
+        items = await loop.run_in_executor(None, jacket_photos, bodies[False])
+        if not items:
+            return await message.answer("Курток без бренда нет.")
+        await message.answer(f"Собираю по одному фото для {len(items)} товаров без бренда. Каталог не меняю.")
+        saved = 0
+        notes = []
+        with tempfile.SpooledTemporaryFile(max_size=2000000) as buf:
+            with zipfile.ZipFile(buf, "w") as archive:
+                async with ClientSession() as client:
+                    for pid, label in items:
+                        if buf.tell() > 40000000:
+                            break
+                        url = bodies["covers"].get(pid)
+                        if not vision_source(url):
+                            notes.append(f"{pid} — нет ссылки")
+                            continue
+                        try:
+                            data = await asyncio.wait_for(vision_image(url, client), 10)
+                            jpg = await loop.run_in_executor(None, jacket_preview, data)
+                        except (VisionPhotoError, ClientError, asyncio.TimeoutError, OSError, ValueError, Image.DecompressionBombError) as exc:
+                            notes.append(f"{pid} — фото недоступно")
+                            if str(exc) == "HTTP 429":
+                                break
+                        else:
+                            archive.writestr(f"{pid}.jpg", jpg)
+                            notes.append(f"{pid} — {label}")
+                            saved += 1
+                        await asyncio.sleep(0.2)
+                archive.writestr("index.txt", "\n".join(notes))
+            buf.seek(0)
+            await message.answer_document(InputFile(buf, filename="jackets.zip"),
+                caption=f"Фото курток без бренда — {saved} из {len(items)}. Имя файла — номер товара.")
+
+
 @dp.message_handler(commands=["jackets_check"], state="*")
 async def check_jackets(message: types.Message):
     if message.chat.type != "private" or not is_admin(message.from_user):
         return
     bodies = await get_catalog_bodies()
+    if message.get_args().strip().lower() == "photos":
+        return await export_jacket_photos(message, bodies)
     summary, report = await asyncio.get_running_loop().run_in_executor(None, jacket_report, bodies[False])
     if not report:
         return await message.answer(summary)
@@ -6236,7 +6311,9 @@ def build_catalog(rows):
                 data[-1]["_supplier"] = photo_key(cover).split("/")[0].lower() if "photo.yupoo.com/" in cover else "yupoo"
             measures = measurements(r["description"]) or measurements(r["name"])
             data[-1]["_display"] = display
-            data[-1]["description"] = display + (f" · Замеры: {measures}" if measures else "")
+            article = re.search(r"\b\d{8}\b", source_name) if section == "Куртки" else None
+            suffix = f" · Артикул {article[0]}" if article else ""
+            data[-1]["description"] = display + suffix + (f" · Замеры: {measures}" if measures else "")
     merge_same_names([x for x in data if not x.get("_supplier") and not x["_manual"] and not x.get("_display")])
     for item in data:
         if source := item.pop("_supplier", False):
