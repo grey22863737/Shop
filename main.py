@@ -5643,6 +5643,65 @@ async def setup_menu_button(url: str):
         pass
 
 
+def five_photo_sneaker(row):
+    """Count the cover once across all colours of one stored product."""
+    if row["category"] not in ("Обувь", "Кроссовки"):
+        return False
+    if storefront_section(row) not in ("Обувь", "Кроссовки"):
+        return False
+    label = " ".join(row[k] or "" for k in ("title", "name", "supplier_hint"))
+    if re.search(r"\b(?:boots?|loafers?|sandals?|slides?|slippers?|clogs?|mules?|heels?|"
+                 r"ugg|crocs|foam\s*runner|cloudrock|ботин\w*|сапог\w*|лофер\w*|сандал\w*|"
+                 r"туфл\w*|шл[её]п\w*|тапк\w*|угги|сланц\w*)\b|靴|拖鞋|凉鞋", label, re.I):
+        return False
+    if row["category"] != "Кроссовки" and not (
+        re.search(r"\b(?:sneakers?|trainers?|running shoes?|basketball shoes?|skate shoes?|"
+                  r"кросс(?:ов\w*|ы)|кеды|gats?|kayano|pegasus|zoomx)\b|运动鞋|板鞋|跑鞋|篮球鞋", label, re.I)
+        or shoe_model(label) or on_card_model(row)
+    ):
+        return False
+    try:
+        groups = photo_groups(row)
+    except (ValueError, TypeError):
+        return False
+    images = {photo_key(u.strip()) for urls in groups.values() for u in urls if u.strip()}
+    if row["photo_url"]:
+        images.add(photo_key(row["photo_url"].strip()))
+    if row["photo_id"] and row["photo_id"] != DEFAULT_PHOTO_ID:
+        images.add(row["photo_id"])
+    images.discard("")
+    return len(images) == 5
+
+
+async def archive_five_photo_sneakers_once():
+    # A committed table (even empty) marks completion. Rollback removes it too.
+    async with pool.acquire() as con, con.transaction():
+        await con.execute("SELECT pg_advisory_xact_lock(20270102, 505)")
+        if await con.fetchval("SELECT to_regclass('shop_sneakers_five_once_20270102') IS NOT NULL"):
+            return
+        await con.execute("CREATE TABLE shop_sneakers_five_once_20270102(pid bigint PRIMARY KEY)")
+        hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
+        ids = []
+        async for row in con.cursor(f"""
+            SELECT id, name, title, category, category_manual, description, {hint},
+                   photo_url, photo_id, color_photos
+            FROM products WHERE active=1 AND category IN ('Обувь','Кроссовки')
+            ORDER BY id FOR UPDATE
+        """, prefetch=250):
+            if five_photo_sneaker(row):
+                ids.append(row["id"])
+        count = await con.fetchval("""
+            WITH archived AS (
+                UPDATE products SET active=0 WHERE active=1 AND id=ANY($1::bigint[]) RETURNING id
+            ), saved AS (
+                INSERT INTO shop_sneakers_five_once_20270102(pid) SELECT id FROM archived RETURNING pid
+            ) SELECT count(*) FROM saved
+        """, ids)
+        if count != len(ids):
+            raise RuntimeError("Не все выбранные карточки отправлены в архив")
+    log.info("Снято с витрины кроссовок с 5 фото: %s", count)
+
+
 async def main():
     global pool
     if not BOT_TOKEN or not DATABASE_URL:
@@ -5658,6 +5717,10 @@ async def main():
         statement_cache_size=0
     )
     await init_db()
+    try:
+        await archive_five_photo_sneakers_once()
+    except Exception:
+        log.exception("Ошибка архивации кроссовок с 5 фото")
     refresh_catalog()
     await bot.delete_webhook(drop_pending_updates=True)
 
