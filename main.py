@@ -364,6 +364,9 @@ def canonical_label(value):
 
 # Preserve the spelling used by the brand filter, including unusual capitalisation.
 EXTRA_BRANDS = {b.casefold(): b for b in (
+    "Mertra", "Rhude", "Enfants Riches Déprimés", "Enfants Riches Deprimes", "Numeris",
+    "Altra", "Tumi", "ALYX 9SM", "Topologie", "Gramicci", "Nanga", "Umbro", "Outdoor Products",
+    "Satoshi Nakamoto", "Grailz", "Junya Watanabe", "Paul & Shark", "Choooself",
     "Saucony", "Alo", "Onitsuka Tiger", "Raf Simons", "Norda", "Mizuno", "Brooks", "Veja",
     "Lanvin", "Alexander McQueen", "Maison Mihara Yasuhiro", "Mihara Yasuhiro", "Vibram",
     "E.R.D", "Purple Brand", "Cole Buxton", "Travis Scott", "Undefeated", "Godspeed", "HUF",
@@ -415,6 +418,15 @@ CARD_TYPES = [
     ("Нижняя одежда", "Shorts", "Шорты", r"shorts|шорты"),
     ("Нижняя одежда", "Pants", "Брюки", r"pants|sweatpants|trousers|joggers?|брюки|штаны"),
     ("Нижняя одежда", "Socks", "Носки", r"socks?|носки"),
+    ("Аксессуары", "Tie", "Галстук", r"neckties?|ties?(?=\s*(?:\d{8}\b|$))|галстук"),
+    ("Аксессуары", "Scarf", "Шарф", r"scarves|scarfs?|шарф"),
+    ("Аксессуары", "Beanie", "Шапка", r"beanies?|шапка"),
+    ("Аксессуары", "Headgear", "Головной убор", r"headgear"),
+    ("Аксессуары", "Umbrella", "Зонт", r"umbrellas?|зонт"),
+    ("Аксессуары", "Earmuffs", "Наушники", r"earmuffs?"),
+    ("Аксессуары", "Gloves", "Перчатки", r"gloves?|перчатки"),
+    ("Нижняя одежда", "Underwear", "Бельё", r"underwear|underpants|boxers|briefs|трусы"),
+    ("Верхняя одежда", "Jersey", "Джерси", r"jerseys?|джерси"),
     ("Аксессуары", "Bag", "Сумка", r"bags?|сумка"),
     ("Аксессуары", "Cap", "Кепка", r"caps?|кепка"),
     ("Аксессуары", "Belt", "Ремень", r"belts?|ремень"),
@@ -533,9 +545,30 @@ WEAR_NOTE = re.compile(
     r"[,/]?\s*i\s*wear\s*(?:size\s*)?[a-z0-9]{1,6}\s+in\s+the\s+photo\s*[.。]?\s*[)）]", re.I)
 
 
+# Only decode short masks at the start of an eight-digit supplier item.
+# Never interpret a size in the middle of a title as a brand.
+ARTICLE_MASKS = {
+    "K T": "Kith", "M RT A": "Mertra", "R U E": "Rhude", "L E": "Loewe",
+    "A I": "AMI Paris", "N K": "Nike", "D O": "Dior", "C.P.": "C.P. Company",
+    "DREW": "Drew House", "SYNA": "Syna World",
+}
+ARTICLE_MASK = re.compile(
+    r"^(?P<prefix>\s*(?:1:1\s+)?(?:TOP\s+\d+\s+PANTS\s+)?(?:\d{2,4}\s+)?)"
+    r"(?P<mask>" + "|".join(map(re.escape, ARTICLE_MASKS)) + r")(?=\s+.*\b\d{8}\b)")
+
+
 @lru_cache(maxsize=8192)
 def supplier_label(value):
     text = WEAR_NOTE.sub(" ", value or "").replace("🔥", " ").replace("\ufe0f", "")
+    text = ARTICLE_MASK.sub(lambda m: m["prefix"] + ARTICLE_MASKS[m["mask"]], text)
+    text = re.sub(r"^(\s*(?:\d+\s+)?)L(?= & (?:NIGO|YAYOI KUSAMA|THE DARJEELING LIMITED)\b)", r"\1Louis Vuitton", text)
+    text = re.sub(r"\bN W BA A E\b", "New Balance", text)
+    text = re.sub(r"\bSilde\b", "Slide", text, flags=re.I)
+    text = re.sub(r"\bFOOTBALLSWEATER\b", "FOOTBALL SWEATER", text)
+    text = re.sub(r"\bBken\b(?=.*\b\d{6,7}\b)", "Birkenstock", text, flags=re.I)
+    text = re.sub(r"\bXY Batch BV(?=\s+3\d-4\d)", "XY Batch Bottega Veneta", text, flags=re.I)
+    text = re.sub(r"(?i)\b(?:WZ (?:Batch )?)?(?:Five Fingers|Finger Chukka Boot)(?=.*(?:\d{2}[WM]\d{4}|S20MLC1))",
+                  "Vibram FiveFingers", text)
     if not re.search(r"the north face", text, re.I) and re.search(r"\b(?:1996 retro nuptse|himalayan goose down 550)\b", text, re.I):
         text = "The North Face " + text
     text = re.sub(r"(?i)\b(?:maison )?mihara yas[u]?hiro\b", "Maison Mihara Yasuhiro", text)
@@ -938,7 +971,108 @@ SALOMON_CONTEXT = re.compile(r"\bsalomon\b|^(?:C\d+\s+)?(?:GX|M|LAB)\s+batch\s+(
 SALOMON_ARTICLE = re.compile(r"(?<![A-Za-z0-9])L?(\d{6})(?:00\d{0,2})?(?!\d)", re.I)
 
 # Keep product lines and variants such as GTX, LED and different generations distinct.
+# Exact style references have priority over descriptions reused across albums.
+# Restrict numeric codes to footwear supplier labels, not arbitrary inventory IDs.
+UGG_STYLES = {
+    "1171541": "Astromel", "1184410": "Micro", "1158313": "Classic Twin Seam New Heights",
+    "1181470": "Quill",
+    "1122553": "Tazz", "1144096": "Tasman Weather Hybrid", "1122170": "Highland",
+    "1158311": "Classic Ultra Mini New Heights", "1186330": "Tasman Woven",
+    "1179472": "Classic Mini Outpost", "1134991": "Classic Mini Platform",
+    "1173930": "Disquette Chalet", "1174512": "Classic Novelty Thermal",
+    "1152050": "Burleigh Chelsea", "1103652": "Classic Double Bow Mini",
+    "1167612": "Bea Mary Jane", "1179050": "Tasman Outpost", "1184390": "Neumel Distort",
+    "1158208": "Neumel High Weather Hybrid", "1151773": "Burleigh Chukka",
+    "1016223": "Classic Short II", "1174574": "RetroChic Lace",
+}
+BOOT_STYLE = re.compile(r"(?<![a-z0-9])(?:W/)?(1\d{6})(?!\d)", re.I)
+TIMBERLAND_STYLE = re.compile(r"\bTB-?(?:0?(?:10061|10073)|110061|110073|0A6DD4|0A1TUU)(?=-|\s|$)", re.I)
+FOOTWEAR_CONTEXT = re.compile(r"\b(?:ugg|snow boots?|(?:OT|ZS|QH) batch)\b", re.I)
+
+
+def footwear_style(value):
+    if FOOTWEAR_CONTEXT.search(value):
+        for article in BOOT_STYLE.findall(value):
+            if article in UGG_STYLES:
+                return "UGG " + UGG_STYLES[article]
+    if TIMBERLAND_STYLE.search(value):
+        return "Timberland 6-Inch Premium Waterproof"
+    if re.search(r"\bTB-?0?(?:23061|32085)\b", value, re.I):
+        return "Timberland Waterproof Chukka"
+    if re.search(r"\bTB-?07353[78]\b", value, re.I):
+        return "Timberland Classic Oxford"
+    if re.search(r"\b(?:sandales chypre|chypre sandals?)\b", value, re.I):
+        return "Hermes Chypre"
+    if re.search(r"\bS20MLC1\b", value, re.I):
+        return "Vibram FiveFingers x Suicoke Low Cut"
+    if re.search(r"\b18W720[123]\b", value, re.I):
+        return "Vibram FiveFingers V-Soul"
+    if re.search(r"\bmind\s*001\b", value, re.I):
+        return "Nike Mind 001"
+    if re.search(r"\bX Batch 3XL (?:SM|SL)\d{4} Slippers\b", value, re.I):
+        return "Balenciaga 3XL Mule"
+    return None
+
+
+def footwear_suffix(model):
+    if model in ("Nike Mind 001", "Balenciaga 3XL Mule"):
+        return "Мюли"
+    if model.startswith(("Birkenstock Arizona", "Hermes Chypre")):
+        return "Сандалии"
+    if model.startswith(("Birkenstock Boston", "Crocs Classic Clog", "UGG Tazz", "UGG Tasman", "UGG Disquette")):
+        return "Сабо"
+    if model.startswith("Timberland"):
+        return "Ботинки"
+    if model.startswith(("UGG", "Vibram FiveFingers")):
+        return "Обувь"
+    if model == "Adidas F50":
+        return "Бутсы"
+    return "Кроссовки"
+
+
 SUPPLIER_SHOES = {
+    "Gucci Ace": r"(?:ot batch|gucci) ace(?=\s+3\d-4\d)",
+    "Puma H-Street OG": r"puma.*\b403692",
+    "Puma Bella UT": r"bella ut",
+    "Under Armour Sola": r"sola(?=.*6005284)",
+    "Nike Mind 002": r"mind\s*002",
+    "Hoka Tor Summit": r"tor summit",
+    "Norda 002": r"norda 002",
+    "Onitsuka Tiger Runspark": r"runsp\s*ark(?=.*1183b480)",
+    "Mizuno Halo Mix TL": r"halo mix tl",
+    "Mizuno Halo Mix": r"halo mix(?! tl)(?=.*(?:d1ga|d1gh))",
+    "Birkenstock Boston Soft Footbed": r"birken(?:stock)? boston soft footbed|(?:bken|birkenstock|bd batch).*?\b0560771",
+    "Bottega Veneta Orbit": r"(?:bv|bottega veneta) orbit|(?:741357|755915)v2x40\d*|816635v55b0\d*|796481v4je1\d*",
+    "Maison Mihara Yasuhiro Peterson": r"a(?:01|11)fw702|a04fw729|a15fw723",
+    "Maison Mihara Yasuhiro Hank": r"a05fw704(?:fw\d+)?",
+    "Maison Mihara Yasuhiro Hank Vintage": r"a09fw734",
+    "Maison Mihara Yasuhiro Wayne": r"a08fw708",
+    "Maison Mihara Yasuhiro Baker": r"a02fw704|a07fw719",
+    "Louis Vuitton Tilted": r"tilted sneaker",
+    "Off-White Out Of Office": r"out of offi?ce(?!\s+(?:ooo )?low)",
+    "Hoka Clifton 11": r"clifton 11|117657[23](?=-[a-z])",
+    "Hoka Clifton Pro": r"clifton pro|11765[13]0(?=-[a-z])",
+    "Nike NOCTA Hot Step 2": r"hot step 2|dz7293(?=-\d{3})",
+    "Asics Gel-AMMG Trail": r"gel[ -]?ammg trail|1203b274",
+    "Asics Gel-AMMG": r"gel[ -]?ammg(?!.*1203b274)|1203b289",
+    "Dior B22": r"gc batch b22",
+    "Adidas F50": r"f50(?=\s+xh\d{4,})",
+    "Adidas Raf Simons Response Trail": r"raf simons response trail(?!\s+2\b)",
+    "Numeris Y825": r"(?:numeris|bd batch).*?\by825",
+    "On Cloudmonster 3": r"3mg1005\d{4}",
+    "On Cloud X 5": r"3(?:mg3008|wg3006)\d{4}",
+    "On K-Tech 2": r"3mg1084\d{4}",
+    "On Cloudsoma": r"cloudsoma",
+    "Vans Knu Skool": r"knu skool|vn0007dq\w{3}",
+    "Vans Era 95": r"(?:otw )?era 95|vn000e8t\w{3}",
+    "Vans Premium Authentic": r"premium authentic|vn000d9n\w{3}",
+    "Vans Authentic 44": r"authentic (?:reissue )?44(?=.*vn0)|vn000d99\w{3}",
+    "Vans Slip-On 98": r"slip-on 98(?=.*vn0)|vn000eg1\w{3}",
+    "Vans Carver Low": r"vn000z3x\w{3}",
+    "Vans Old Skool 36": r"(?:batc)?old skool 36|vn000e8v\w{3}",
+    "Vans Old Skool Bolt": r"vn0009q5\w{3}",
+    "Altra Timp 5 BOA": r"timp 5 boa",
+    "Birkenstock Arizona Soft Footbed": r"(?:bken|birkenstock|bd batch).*?\b0?95130[13]",
     "Converse Chuck 70 High": r"chuck taylor all star 70 hi",
     "Converse Chuck Taylor All Star High": r"chuck taylor all star hi",
     "Adidas Raf Simons Ozweego 3": r"ozweego 3 raf simons",
@@ -962,7 +1096,6 @@ SUPPLIER_SHOES = {
     "Dior B33": r"batch b33(?=.*3\d-4\d)",
     "Saucony ProGrid Guide 7": r"progrid guide\s*7",
     "Mizuno Wave Prophecy": r"wave prophecy(?=\s+3\d-4\d)",
-    "Mizuno Halo Mix": r"halo mix(?=.*d1ga)",
     "Adidas Adizero Evo SL": r"adizero evo sl",
     "Adidas Adizero Boston 13": r"adizero boston 13",
     "Adidas Yeezy Foam": r"foam rnnr",
@@ -982,7 +1115,7 @@ SUPPLIER_SHOES = {
     "Balenciaga Track 3.0 LED": r"track\s*3\.0.*led",
     "Balenciaga Track 3.0": r"track\s*3\.0",
     "Balenciaga Runner": r"runner\s*7\.[05]|7 runner",
-    "Balenciaga 3XL": r"x batch 3xl(?=\s+\w*\d{4}\s+3\d-4\d)",
+    "Balenciaga 3XL": r"x batch 3xl(?=\s+\w*\d{4}\s+(?:[a-z]+\s+)?3\d-4\d)",
     "Balenciaga Defender": r"defender(?=\s+3\d-4\d)",
     "Balenciaga Pocket": r"(?:balenciaga )?pocket (?:sneaker|pocket|27)",
     "Balenciaga Radar": r"balenciaga radar",
@@ -995,10 +1128,9 @@ SUPPLIER_SHOES = {
     "Dior B30": r"b30(?=\s+(?:h\d|black|white|grey|blue|navy|brown|beige|3\d-4\d))",
     "Lanvin Curb": r"(?:lanvin )?leather curb(?!.*(?:three generations|3rd))",
     "Lanvin Curb 3": r"(?:lanvin )?leather curb.*(?:three generations|3rd)",
-    "Bottega Veneta Orbit": r"(?:bv|bottega veneta) orbit",
     "Loewe Ballet Runner 2.0": r"ballet runner 2\.0",
     "Off-White Be Right Back": r"be right back",
-    "Off-White Out Of Office Low": r"out of office(?: ooo)? low",
+    "Off-White Out Of Office Low": r"out of offi?ce(?: ooo)? low",
     "Off-White ODSY-2000": r"odsy[ -]?2000",
     "Off-White Off Court Low 3.0": r"3\.0 off court low",
     "On The Roger Pro 3": r"the roger pro 3",
@@ -1024,10 +1156,7 @@ SUPPLIER_SHOES = {
     "Raf Simons Cylon-21": r"raf simons cylon-21",
     "Raf Simons Antei Low": r"raf simons antei low",
     "Raf Simons Pharaxus": r"raf simons pharaxus",
-    "Vans Authentic 44": r"authentic 44(?=.*vn0)",
-    "Vans Slip-On 98": r"slip-on 98(?=.*vn0)",
     "Birkenstock Arizona Birkibuc": r"birken(?:stock)? arizona birkibuc",
-    "Birkenstock Boston Soft Footbed": r"birken(?:stock)? boston soft footbed",
     "Crocs Classic Clog": r"crocs classic clog",
 }
 SUPPLIER_SHOE_RE = re.compile(r"(?<![a-z0-9])(?:" + "|".join(
@@ -1087,7 +1216,7 @@ def family_model(label):
     value = value.replace("德训鞋", " GAT ").replace("德训", " GAT ")
     if re.search(r"[\u4e00-\u9fff]", value):
         value = translate_terms(value)
-    if model := supplier_shoe(value):
+    if model := footwear_style(value) or supplier_shoe(value):
         return model
     if re.search(r"\b(?:balenciaga|blcg|bale|巴黎世家)\b", value, re.I):
         if re.search(r"\brunning\b(?!\s+shoes?\b)", value, re.I) and not BAL_FAMILIES.search(value):
@@ -1114,8 +1243,10 @@ def label_model(label):
     if not label:
         return None
     kind = card_type(label)
-    if kind and kind[1] != "Sneakers":
+    if kind and kind[0] != "Обувь":
         return None
+    if kind and kind[1] != "Sneakers":
+        return footwear_style(label)
     if re.search(TYPE_TOP_RE + "|" + TYPE_LOWER_RE + "|" + TYPE_ACC_RE, label, re.I):
         return None
     return family_model(label)
@@ -1124,6 +1255,8 @@ def label_model(label):
 def source_shoe_name(name, brand):
     """Keep unfamiliar named models, without promoting stock codes or generic labels."""
     if re.search(r"(?i)\b(?:batch|^)\s*(?:RO / Rick Owens|Alexander McQueen|Golden Goose(?: Deluxe Brand)?)\s*(?:\d+|Black|Pink|Green)?$", name):
+        return None
+    if re.search(r"(?i)\b(?:Vibram FiveFingers|Bottega Veneta|Birkenstock)\b", name) and not shoe_core(CARD_BRAND.sub(" ", name)):
         return None
     if not brand or re.search(r"(?i)https?://|whatsapp|telegram|@|yupoo", name):
         return None
@@ -1160,6 +1293,8 @@ def resolved_product(row):
     sneaker = (not kind or kind[1] == "Sneakers") and not re.search(
         TYPE_TOP_RE + "|" + TYPE_LOWER_RE + "|" + TYPE_ACC_RE, fields[0], re.I)
     brand = ""
+    if kind and kind[0] == "Обувь" and not sneaker:
+        model = next((v for field in fields if field and (v := footwear_style(field))), None)
     if sneaker:
         brand = next((b for v in [title, *fields] if (b := brand_of(v))), "")
         for field in fields:
@@ -1184,12 +1319,17 @@ def resolved_product(row):
     if (not model and sneaker and category == "Обувь" and (not title or generic)
             and not row.get("category_manual") and explicit_category(name) in (None, "Обувь")):
         model = source_shoe_name(name, brand)
-    if category != row["category"] or (generic and model and category == "Обувь"):
+    if not row.get("category_manual") and category == "Обувь" and model in ("Nike Mind 001", "Balenciaga 3XL Mule"):
+        category = "Шлёпанцы"
+    if category == "Аксессуары" and category != row["category"] and row.get("sizes"):
+        row = dict(row, sizes="Универсальный")
+    if category != row["category"] or (generic and model and category in ("Обувь", "Шлёпанцы")):
         row = dict(row, category=category, title=None if generic and model else row["title"])
-    if category == "Обувь" and row.get("sizes") and not row.get("category_manual"):
+    if category in ("Обувь", "Шлёпанцы") and row.get("sizes") and not row.get("category_manual"):
         if re.search(SIZE_RANGE_RE, name) and not re.search(r"\b(?:3[5-9]|4[0-8])\b", row["sizes"]):
             row = dict(row, sizes=parse_sizes_from_title(name, category))
-    if category != "Обувь" or (title and not generic and not on_model(title)):
+    allowed_slide = category == "Шлёпанцы" and model in ("Nike Mind 001", "Balenciaga 3XL Mule")
+    if (category != "Обувь" and not allowed_slide) or (title and not generic and not on_model(title)):
         model = None
     return row, model
 
@@ -5415,6 +5555,8 @@ def supplier_group(category, name, brand, display, fallback, source="", price=No
         return (category, brand, "shoe", model.casefold())
     if category == "Обувь" and display.endswith("Footwear / Обувь"):
         return None
+    if category == "Шлёпанцы" and not brand:
+        return None
     if category == "Обувь" and (not shoe_core(name) or not name_key(category, base_model(name))):
         return None
     kind = card_type(name) or card_type(display)
@@ -5449,7 +5591,7 @@ def storefront_section(row):
     category = row["category"]
     if row["category_manual"] or category in SPECIAL_SECTIONS:
         return category
-    for label in (row["title"], row["name"], row["supplier_hint"]):
+    for label in (row["title"], supplier_label(row["name"]) if row["source"] == "yupoo" else row["name"], row["supplier_hint"]):
         if not label:
             continue
         if re.search(r"\b(?:long[- ]?sleeves?|лонгслив\w*)\b", label, re.I):
@@ -5528,15 +5670,9 @@ def build_catalog(rows):
             "color_photos": cp,
             "photo_url": f"/api/img/{r['id']}",
         })
-        if model and section == "Обувь":
+        if model and section in ("Обувь", "Шлёпанцы"):
             brand = "On" if model.startswith("On ") else brand_of(model) or raw_brand
-            suffix = "Кроссовки"
-            if model == "Nike Mind 001":
-                suffix = "Мюли"
-            elif model.startswith("Birkenstock Arizona"):
-                suffix = "Сандалии"
-            elif model.startswith(("Birkenstock Boston", "Crocs Classic Clog")):
-                suffix = "Сабо"
+            suffix = footwear_suffix(model)
             display = model if brand == "On" else model + " / " + suffix
             measures = measurements(desc) or measurements(source_name)
             data[-1].update(brand=brand, _manual=None, _title=model, _display=display,
