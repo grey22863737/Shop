@@ -1,3 +1,4 @@
+from functools import lru_cache
 import hashlib
 import asyncio
 import base64
@@ -63,7 +64,7 @@ log = logging.getLogger("shop_bot")
 bot = Bot(token=BOT_TOKEN, parse_mode=types.ParseMode.HTML)
 dp = Dispatcher(bot, storage=MemoryStorage())
 
-CATEGORIES = ["Обувь", "Шлёпанцы", "Футболки", "Кофты", "Верхняя одежда", "Нижняя одежда", "Аксессуары"]
+CATEGORIES = ["Обувь", "Шлёпанцы", "Футболки", "Кофты", "Куртки", "Верхняя одежда", "Нижняя одежда", "Аксессуары"]
 STATUSES = ["Принят", "Оформление", "Отправка", "Отправлен", "В пути", "Доставлен", "Отменён"]
 EMOJI_IDS = {"catalog": "5436318760006863764", "cart": "5938492039971737551", "fav": "6030425896546996257",
              "orders": "5778672437122045013", "reviews": "6037421444789440735", "support": "5891207662678317861",
@@ -201,11 +202,43 @@ def sale_eur(category: str, name: str, cny: float) -> float:
 RETAIL_FACTOR = 1.12
 
 
-def product_bundle(p):
+JACKET_RE = re.compile(r"\b(?:jackets?|bombers?|windbreakers?|parkas?|puffers?|anoraks?|куртк\w*|пуховик\w*|бомбер\w*|ветровк\w*|анорак\w*)\b|羽绒服|夹克", re.I)
+
+
+@lru_cache(maxsize=32768)
+def suit_label(value):
+    value = value or ""
+    if re.search(r"\b(?:tracksuits?|track[ -]suits?|sweat[ -]?suits?)\s+(?:pants|tops?|jackets?|bottoms?|trousers|hoodies?)\b", value, re.I):
+        return False
+    if re.search(r"\b(?:track[ -]?suits?|sweat[ -]?suits?|jogging suits?|спортивн\w* костюм\w*|спорткостюм\w*)\b|运动套装", value, re.I):
+        return True
+    bottom = re.search(r"\b(?:pants|sweatpants|trousers|joggers?|штаны|брюки)\b", value, re.I)
+    top = re.search(r"\b(?:hoodies?|hoody|sweatshirts?|jackets?|zip[- ]?up coat|худи|толстовка|кофта)\b", value, re.I)
+    pair = re.search(r"\btop\s+(?:\d+\s+)?pants\b", value, re.I)
+    return bool(bottom and (top or (pair and not re.search(r"\b(?:t-?shirts?|tees?|shorts|shirts?)\b",value,re.I))))
+
+
+def is_tracksuit(p):
+    return any(suit_label(p.get(k)) for k in ("name","title","supplier_hint"))
+
+
+def runner_price(p, model):
+    return any(re.search(r"\b(?:balenciaga|blcg)\s+runner(?:\s+led)?(?:\s*/.*)?$", v.strip(), re.I)
+               for v in (model, p.get("title"), p.get("name")) if v)
+
+
+def product_bundle(p, model=False):
+    if model is False:
+        _, model = resolved_product(p)
     # Apply once at the catalog/checkout boundary. Stored orders keep their totals.
+    if not p.get("fixed_eur") and runner_price(p, model):
+        unit = 112 / FX["EUR"]
+        return {"price":round(unit * FX["RUB"]), "price_mdl":round(unit * FX["MDL"],2),
+                "price_usd":round(unit * FX["USD"],2), "price_eur":112.0}
     prices = base_product_bundle(p)
+    factor = RETAIL_FACTOR * (1.30 if is_tracksuit(p) else 1)
     for field in ("price", "price_mdl", "price_usd", "price_eur"):
-        value = prices[field] * RETAIL_FACTOR
+        value = prices[field] * factor
         prices[field] = round(value) if field == "price" else round(value, 2)
     return prices
 
@@ -341,7 +374,6 @@ SIZE_RANGE_RE = r"(?<![\d.])(?:3[5-9]|4[0-2])(?:\.5)?\s*[-–—~]\s*4[0-8](?:\.
 
 
 # Keep supplier names intact for variant matching, search and order records.
-from functools import lru_cache
 
 # Long masked spellings can be normalized in both supplied titles and OCR text.
 ALIASES = {
@@ -404,7 +436,7 @@ CARD_TYPES = [
     ("Обувь", "Sandals", "Сандалии", r"sandals?|сандалии"),
     ("Обувь", "Slides", "Шлёпанцы", r"slides?|slippers?|шл[её]панцы"),
     ("Обувь", "Sneakers", "Кроссовки", r"sneakers?|trainers?|кроссовки|кеды"),
-    ("Верхняя одежда", "Tracksuit", "Спортивный костюм", r"track[ -]?suits?|спортивный костюм"),
+    ("Верхняя одежда", "Tracksuit", "Спортивный костюм", r"track[ -]?suits?(?!\s+(?:pants|tops?|jackets?|bottoms?|trousers|hoodies?)\b)|спортивный костюм"),
     ("Верхняя одежда", "Football Kit", "Футбольная форма", r"football kit"),
     ("Верхняя одежда", "Basketball Apparel", "Баскетбольная форма", r"nba basketball(?=\s+\d{8}\b)"),
     ("Верхняя одежда", "Long Sleeve", "Лонгслив", r"long[- ]?sleeves?|лонгслив"),
@@ -454,7 +486,7 @@ CARD_TYPES = [
 ]
 CARD_PATTERN = re.compile(r"\b(?:" + "|".join(f"({p})" for _, _, _, p in CARD_TYPES) + r")\b", re.I)
 CARD_DEFAULT = {"Шлёпанцы": ("Slides", "Шлёпанцы"), "Футболки": ("T-Shirt", "Футболка"),
-                "Кофты": ("Sweatshirt", "Кофта"),
+                "Куртки": ("Jacket", "Куртка"), "Кофты": ("Sweatshirt", "Кофта"),
                 "Обувь": ("Footwear", "Обувь"), "Верхняя одежда": ("Tops", "Верхняя одежда"),
                 "Нижняя одежда": ("Bottoms", "Нижняя одежда"), "Аксессуары": ("Accessories", "Аксессуары")}
 
@@ -649,6 +681,8 @@ def order_item_name(row, resolved=None):
     row, model = resolved if resolved is not None else resolved_product(row)
     if model:
         return model
+    if is_tracksuit(row) and not row.get("title"):
+        return suit_name(row)
     if row.get("_photo_brand"):
         return card_name(" ".join(supplier_labels(row)), row["category"])
     if row["title"]:
@@ -661,6 +695,11 @@ def order_item_name(row, resolved=None):
         if brand and not brand_of(name):
             name = f"{brand} {name}"
     return english_name(name, row["category"], row["id"])
+
+
+def suit_name(row):
+    brand = brand_of(supplier_label(row["name"])) or brand_of(row.get("supplier_hint"))
+    return f"{brand} Tracksuit / Спортивный костюм".strip()
 
 
 def card_name(raw, category):
@@ -2725,7 +2764,7 @@ def auto_signature(row):
 def auto_display(row):
     """Resolve normal prices first. Only change presentation of unedited cards."""
     product, model = resolved_product(row)
-    prices = product_bundle(product)
+    prices = product_bundle(product, model)
     entry = AUTO_RESULTS.get(row["id"]) if auto_enabled else None
     if not entry or auto_signature(row) != entry[0] or model:
         return product, model, prices
@@ -2735,6 +2774,8 @@ def auto_display(row):
             product = dict(product, category="Обувь",
                            sizes=parse_sizes_from_title(row["name"], "Обувь"))
         model = shoe
+        if runner_price(product, model):
+            prices = product_bundle(product, model)
     if brand:
         product = dict(product, supplier_hint=(brand + " " + (row["supplier_hint"] or "")).strip(),
                        _photo_brand=True)
@@ -4959,7 +5000,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
   <div class="cats" id="filtersBar"></div>
   <select hidden id="photoFilter" class="input" aria-label="Количество фото в карточке" style="display:none;margin:0 14px 10px;width:calc(100% - 28px)" onchange="changePhotoFilter()"></select>
   <select id="brandFilter" class="input" aria-label="Бренд" style="margin:0 14px 12px;width:calc(100% - 28px)" onchange="visibleCount=30;renderGrid()"></select>
-  <div class="bulk-toolbar" id="bulkToolbar"><b id="bulkCount">Выбрано: 0</b><button class="btn-ghost" onclick="bulkDelete()">Удалить</button><select id="bulkCategory"><option value="">Переместить в категорию…</option><option>Обувь</option><option>Шлёпанцы</option><option>Футболки</option><option>Кофты</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select><button class="btn-primary" onclick="bulkMove()">Переместить</button><button class="btn-ghost" onclick="selectAllFound()">Выбрать все найденные</button><input id="mergeName" class="input" placeholder="Общее название"><button class="btn-ghost" onclick="bulkMerge()">Объединить в карточку</button><button class="btn-ghost" onclick="clearBulkSelection()">Отмена</button></div>
+  <div class="bulk-toolbar" id="bulkToolbar"><b id="bulkCount">Выбрано: 0</b><button class="btn-ghost" onclick="bulkDelete()">Удалить</button><select id="bulkCategory"><option value="">Переместить в категорию…</option><option>Обувь</option><option>Шлёпанцы</option><option>Футболки</option><option>Кофты</option><option>Куртки</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select><button class="btn-primary" onclick="bulkMove()">Переместить</button><button class="btn-ghost" onclick="selectAllFound()">Выбрать все найденные</button><input id="mergeName" class="input" placeholder="Общее название"><button class="btn-ghost" onclick="bulkMerge()">Объединить в карточку</button><button class="btn-ghost" onclick="clearBulkSelection()">Отмена</button></div>
   <div class="grid" id="productsGrid"></div>
   <button class="load-more" id="loadMoreBtn" onclick="loadMore()" style="display:none;">Показать ещё</button>
 </div>
@@ -5060,7 +5101,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
     <div id="adminBlock" style="display:none; margin-top:12px; border-top:1px solid var(--border); padding-top:12px;">
       <div class="label">Админ</div>
       <label class="label" for="moveCategorySelect">Переместить в категорию</label>
-      <select id="moveCategorySelect" class="input" style="margin-bottom:10px;"><option>Обувь</option><option>Шлёпанцы</option><option>Футболки</option><option>Кофты</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select>
+      <select id="moveCategorySelect" class="input" style="margin-bottom:10px;"><option>Обувь</option><option>Шлёпанцы</option><option>Футболки</option><option>Кофты</option><option>Куртки</option><option>Верхняя одежда</option><option>Нижняя одежда</option><option>Аксессуары</option></select>
       <button class="btn-ghost" style="width:100%; margin-bottom:10px;" onclick="moveProductCategory()">Переместить товар</button>
       <button class="btn-ghost" style="width:100%; margin-bottom:10px;" onclick="deleteProduct()">Удалить товар</button>
       <label class="label" for="adminName">Название</label>
@@ -5173,7 +5214,7 @@ async function loadCatalog() {
   }
 }
 function renderCats() {
-  const order = ["Обувь", "Шлёпанцы", "Футболки", "Кофты", "Верхняя одежда", "Нижняя одежда", "Аксессуары"];
+  const order = ["Обувь", "Шлёпанцы", "Футболки", "Кофты", "Куртки", "Верхняя одежда", "Нижняя одежда", "Аксессуары"];
   const cats = ["Все", ...order.filter(c => products.some(p => p.category === c))];
   document.getElementById("catsBar").innerHTML = cats.map(c => `<button class="cat-pill ${c===activeCat?'active':''}" onclick="setCat('${c}')">${c}</button>`).join("");
 }
@@ -5980,8 +6021,9 @@ def supplier_group(category, name, brand, display, fallback, source="", price=No
     return (category, brand, display, fallback) if fallback else None
 
 
-SPECIAL_SECTIONS = ("Шлёпанцы", "Футболки", "Кофты")
+SPECIAL_SECTIONS = ("Шлёпанцы", "Футболки", "Кофты", "Куртки")
 SECTION_RULES = [
+    ("Куртки", JACKET_RE),
     ("Шлёпанцы", re.compile(r"\b(?:slides?|slippers?|flip[- ]?flops?|шл[её]панц\w*|сланц\w*)\b", re.I)),
     ("Кофты", re.compile(r"\b(?:hoodies?|hooded sweatshirts?|sweatshirts?|crewnecks?|sweaters?|cardigans?|кофт\w*|худи|толстовк\w*|свитшот\w*|свитер\w*|кардиган\w*)\b", re.I)),
     ("Футболки", re.compile(r"\b(?:t[- ]?shirts?|tees?|футболк\w*)\b", re.I)),
@@ -5990,7 +6032,13 @@ SECTION_RULES = [
 
 def storefront_section(row):
     category = row["category"]
-    if row["category_manual"] or category in SPECIAL_SECTIONS:
+    if row["category_manual"]:
+        return category
+    if is_tracksuit(row):
+        return "Верхняя одежда"
+    if JACKET_RE.search(row["name"] or "") or JACKET_RE.search(row["title"] or ""):
+        return "Куртки"
+    if category in SPECIAL_SECTIONS:
         return category
     for label in (row["title"], supplier_label(row["name"]) if row["source"] == "yupoo" else row["name"], row["supplier_hint"]):
         if not label:
@@ -6070,7 +6118,14 @@ def build_catalog(rows):
             "color_photos": cp,
             "photo_url": f"/api/img/{r['id']}",
         })
-        if model and section in ("Обувь", "Шлёпанцы"):
+        if is_tracksuit(r) and not r["title"]:
+            display = suit_name(r)
+            article = re.search(r"\b\d{8}\b", source_name)
+            measures = measurements(desc) or measurements(source_name)
+            data[-1].update(_display=display, _title=display,
+                            _key=("tracksuit", raw_brand, article[0]) if article and raw_brand else None,
+                            description=display + (f" · Замеры: {measures}" if measures else ""))
+        elif model and section in ("Обувь", "Шлёпанцы"):
             brand = "On" if model.startswith("On ") else brand_of(model) or raw_brand
             suffix = footwear_suffix(model)
             display = model if brand == "On" else model + " / " + suffix
@@ -6477,7 +6532,13 @@ async def handle_admin_edit_product(request):
         if name:
             await con.execute("UPDATE products SET title=$1 WHERE id=ANY($2::bigint[])", name, ids)
         if 0 < eur < 100000:
-            await con.execute("UPDATE products SET fixed_eur=$1 WHERE id=ANY($2::bigint[])", eur / RETAIL_FACTOR, ids)
+            hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
+            rows = await con.fetch(f"SELECT id,name,title,{hint} FROM products WHERE id=ANY($1::bigint[])", ids)
+            for suit in (False, True):
+                group = [r["id"] for r in rows if is_tracksuit(r) == suit]
+                if group:
+                    await con.execute("UPDATE products SET fixed_eur=$1 WHERE id=ANY($2::bigint[])",
+                                      eur / (RETAIL_FACTOR * (1.30 if suit else 1)), group)
     return web.json_response({"ok": True})
 
 
