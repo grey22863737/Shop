@@ -364,7 +364,7 @@ def canonical_label(value):
 
 # Preserve the spelling used by the brand filter, including unusual capitalisation.
 EXTRA_BRANDS = {b.casefold(): b for b in (
-    "Mertra", "Rhude", "Enfants Riches Déprimés", "Enfants Riches Deprimes", "Numeris",
+    "Keen", "Vareallday", "Rough Play", "Mertra", "Rhude", "Enfants Riches Déprimés", "Enfants Riches Deprimes", "Numeris",
     "Altra", "Tumi", "ALYX 9SM", "Topologie", "Gramicci", "Nanga", "Umbro", "Outdoor Products",
     "Satoshi Nakamoto", "Grailz", "Junya Watanabe", "Paul & Shark", "Choooself",
     "Saucony", "Alo", "Onitsuka Tiger", "Raf Simons", "Norda", "Mizuno", "Brooks", "Veja",
@@ -424,6 +424,10 @@ CARD_TYPES = [
     ("Аксессуары", "Headgear", "Головной убор", r"headgear"),
     ("Аксессуары", "Umbrella", "Зонт", r"umbrellas?|зонт"),
     ("Аксессуары", "Earmuffs", "Наушники", r"earmuffs?"),
+    ("Аксессуары", "Wristband", "Напульсник", r"wristbands?|напульсник"),
+    ("Аксессуары", "Knee Pad", "Наколенник", r"knee pads?|наколенник"),
+    ("Аксессуары", "Towel", "Полотенце", r"towels?|полотенце"),
+    ("Аксессуары", "Backpack", "Рюкзак", r"backpacks?|рюкзак"),
     ("Аксессуары", "Gloves", "Перчатки", r"gloves?|перчатки"),
     ("Нижняя одежда", "Underwear", "Бельё", r"underwear|underpants|boxers|briefs|трусы"),
     ("Верхняя одежда", "Jersey", "Джерси", r"jerseys?|джерси"),
@@ -560,6 +564,11 @@ ARTICLE_MASK = re.compile(
 @lru_cache(maxsize=8192)
 def supplier_label(value):
     text = WEAR_NOTE.sub(" ", value or "").replace("🔥", " ").replace("\ufe0f", "")
+    text = re.sub(r"\bCPCOMPANY\b", "C.P. Company", text, flags=re.I)
+    if re.search(r"\b(?:Thorium|Solano)(?: Down)? (?:Hoody|Hoodie|Vest|Jacket)\b", text, re.I) and not brand_of(text):
+        text = "Arc'teryx " + text
+    if re.search(r"\bTF 20\d\d\b.*\b(?:CU4489|FB7921|IH4302|HV0949)\b", text, re.I):
+        text = re.sub(r"\bTF\b", "Nike Tech Fleece", text, count=1)
     text = ARTICLE_MASK.sub(lambda m: m["prefix"] + ARTICLE_MASKS[m["mask"]], text)
     text = re.sub(r"^(\s*(?:\d+\s+)?)L(?= & (?:NIGO|YAYOI KUSAMA|THE DARJEELING LIMITED)\b)", r"\1Louis Vuitton", text)
     text = re.sub(r"\bN W BA A E\b", "New Balance", text)
@@ -613,6 +622,8 @@ def order_item_name(row, resolved=None):
     row, model = resolved if resolved is not None else resolved_product(row)
     if model:
         return model
+    if row.get("_photo_brand"):
+        return card_name(" ".join(supplier_labels(row)), row["category"])
     if row["title"]:
         return row["title"]
     name = public_name(row["name"])
@@ -995,6 +1006,8 @@ def footwear_style(value):
         for article in BOOT_STYLE.findall(value):
             if article in UGG_STYLES:
                 return "UGG " + UGG_STYLES[article]
+    if re.search(r"\bXC2\.0 Batch 35\.5-48 10061\b", value, re.I):
+        return "Timberland 6-Inch Premium Waterproof"
     if TIMBERLAND_STYLE.search(value):
         return "Timberland 6-Inch Premium Waterproof"
     if re.search(r"\bTB-?0?(?:23061|32085)\b", value, re.I):
@@ -1031,6 +1044,20 @@ def footwear_suffix(model):
 
 
 SUPPLIER_SHOES = {
+    "Asics Gel-Nimbus 28": r"1011c127|1012b899",
+    "Asics Gel-Nimbus 29": r"1011c335|1012c060",
+    "Mizuno Wave Lightning Z8": r"wave lightning z8",
+    "Mizuno Wave Prophecy 13.2": r"wave prophecy 13\.2",
+    "Numeris Eclipse": r"eclipse(?=.*p-num689)",
+    "Numeris Signet": r"(?:batch)?signet(?=.*p-num689)",
+    "Adidas Hyperboost Edge": r"hyperboost edge",
+    "Adidas Badbo 1.0": r"badbo 1\.0",
+    "New Balance Ellipse v1": r"ellipse v1(?=.*melps)",
+    "Gucci Cub3d": r"cub3d",
+    "Dior B9S": r"bd batch b9s",
+    "Puma H-Street": r"puma.*\b403775",
+    "Nike Air Max Dawn": r"air max dawn",
+    "Keen Zionic ADV": r"zionic adv",
     "Gucci Ace": r"(?:ot batch|gucci) ace(?=\s+3\d-4\d)",
     "Puma H-Street OG": r"puma.*\b403692",
     "Puma Bella UT": r"bella ut",
@@ -1078,7 +1105,7 @@ SUPPLIER_SHOES = {
     "Adidas Raf Simons Ozweego 3": r"ozweego 3 raf simons",
     "Adidas Raf Simons Ozweego Bunny": r"ozweego bunny raf simons",
     "Adidas Ozweego": r"ozweego(?= (?:[a-z]{1,2}\d{4,5}|raf simons))",
-    "Adidas Japan": r"japan(?=.*ih5489)",
+    "Adidas Japan": r"japan(?=.*(?:ih5489|ih5490))",
     "The North Face Glenclyffe Urban Low": r"glenclyffe urban(?=.*nf0a8a96)",
     "The North Face Glenclyffe Urban": r"glenclyffe urban",
     "Asics Gel-Kayano 14": r"1203a(?:537|549)|1201a(?:019|457)|1202a105",
@@ -2608,12 +2635,322 @@ def review_page(rows):
         if re.search(r"\b(?:Footwear|Tops|Bottoms|Accessories)\s*/", label, re.I):
             issues_for_row.append("общий тип")
         if (item["category"] == "Обувь" and not label_model(label) and not row["title"]
+                and not (auto_enabled and (saved := AUTO_RESULTS.get(row["id"])) and saved[2]
+                         and saved[0] == auto_signature(row))
                 and not label_model(row["name"]) and not label_model(row["supplier_hint"])):
             issues_for_row.append("проверить модель")
         if issues_for_row:
             original = re.split(r"https?://|www\.|whatsapp|telegram|@", public_name(row["name"]), flags=re.I)[0]
             issues.append(f"№{row['id']} · {item['category']} · {label[:90]} ← {original[:120]} · {', '.join(issues_for_row)}")
     return issues
+
+
+# Optional, reversible storefront hints. Never modify a product row from OCR.
+AUTO_RESULTS = {}
+auto_enabled = False
+auto_status = "Инициализация"
+auto_wake = asyncio.Event()
+auto_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".catalog-ocr.sqlite3")
+
+
+def auto_signature(row):
+    return vision_signature(row) if not (row.get("title") or row.get("category_manual")
+        or row.get("photos_manual") or row["source"] != "yupoo" or row["album_id"] == "hoodie_main") else None
+
+
+def auto_display(row):
+    """Resolve normal prices first. Only change presentation of unedited cards."""
+    product, model = resolved_product(row)
+    prices = product_bundle(product)
+    entry = AUTO_RESULTS.get(row["id"]) if auto_enabled else None
+    if not entry or auto_signature(row) != entry[0] or model:
+        return product, model, prices
+    _, brand, shoe = entry
+    if shoe:
+        if product["category"] != "Обувь":
+            product = dict(product, category="Обувь",
+                           sizes=parse_sizes_from_title(row["name"], "Обувь"))
+        model = shoe
+    if brand:
+        product = dict(product, supplier_hint=(brand + " " + (row["supplier_hint"] or "")).strip(),
+                       _photo_brand=True)
+    return product, model, prices
+
+
+def auto_candidate(row):
+    """Skip identified models, labelled clothing and albums without independent images."""
+    product, model = resolved_product(row)
+    if model:
+        return False
+    name, hint, desc = supplier_labels(row)
+    kind = card_type(name) or card_type(hint)
+    return (not any(brand_of(v) for v in (name, hint, desc))
+            or not kind or product["category"] == "Обувь")
+
+
+def auto_evidence(row, readings):
+    """One vote per distinct image. Never persist raw OCR output."""
+    from collections import Counter
+    names, shoes = Counter(), Counter()
+    source, hint, desc = supplier_labels(row)
+    known = {brand_of(v) for v in (source, hint, desc)} - {""}
+    kind = card_type(source) or card_type(hint)
+    for text in readings:
+        words = " ".join(text.split())[:1200]
+        brands = {brand_of(m[0]) for m in CARD_BRAND.finditer(words)
+                  if len(m[0]) >= 4 and m[0].casefold() not in
+                  {"represent", "essential", "essentials", "coach", "guess", "palace",
+                   "diesel", "pleasures", "originals"}}
+        brands.discard("")
+        names.update(brands)
+        # Require both the written brand and recognizable model on the same photo.
+        # Do not accept a bare stock number, a size or ambiguous generic models.
+        if len(brands) == 1:
+            model = label_model(words)
+            if (model and brand_of(model) in brands and model not in
+                    {"Balenciaga 3XL", "Balenciaga 10XL", "Balenciaga Cargo", "Balenciaga Track",
+                     "Nike Mind 001", "Nike Blazer", "Nike Air Force 1 Shadow"}
+                    and not re.search(r"\b(?:size|sizes)\s+(?:3XL|10XL)\b", words, re.I)):
+                shoes[model] += 1
+    if len(names) != 1 or len(shoes) > 1:
+        return "", ""
+    brand, votes = names.most_common(1)[0]
+    if votes < 2 or (known and known != {brand}):
+        return "", ""
+    can_move = (not kind and row["category"] in ("Верхняя одежда", "Обувь")
+                and not re.search(r"\b(?:apparel|clothing|sportswear|jersey|kit|wear|vest)\b", source, re.I)
+                and not re.search(TYPE_TOP_RE + "|" + TYPE_LOWER_RE + "|" + TYPE_ACC_RE, source, re.I))
+    if shoes and (can_move or (kind and kind[1] == "Sneakers")):
+        model, votes = shoes.most_common(1)[0]
+        if votes >= 2:
+            return brand, model
+    return ("", "") if known else (brand, "")
+
+
+def auto_frame(data):
+    # Downsample before OCR and remove borders where supplier watermarks are common.
+    with Image.open(io.BytesIO(data)) as im:
+        w, h = im.size
+        if w*h > 12000000 or min(w,h) < 100 or im.format not in ("JPEG","PNG","WEBP"):
+            raise ValueError("unsupported frame")
+        im.draft("L", (900,900))
+        im.thumbnail((1100,1100))
+        w,h = im.size
+        gray = im.convert("L").crop((w//12,h//12,w-w//12,h-h//12))
+        buf = io.BytesIO()
+        gray.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+async def auto_read(frame):
+    import shutil
+    cmd = ["tesseract","stdin","stdout","-l","eng","--psm","11"]
+    if shutil.which("nice"):
+        cmd = ["nice", "-n", "12", *cmd]
+    proc = await asyncio.create_subprocess_exec(*cmd, stdin=-1,stdout=-1,stderr=-3,
+                                               env=dict(os.environ, OMP_THREAD_LIMIT="1"))
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(frame), 12)
+        if proc.returncode:
+            raise RuntimeError("OCR")
+        return out.decode(errors="ignore")[:1200]
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+
+
+def auto_room():
+    # Check both the host and a possible cgroup v2 service limit.
+    try:
+        with open("/proc/meminfo") as f:
+            available = int(next(x for x in f if x.startswith("MemAvailable:")).split()[1])*1024
+        root = "/sys/fs/cgroup"
+        if os.path.isfile(root+"/memory.max"):
+            with open(root+"/memory.max") as f:
+                limit = f.read().strip()
+            if limit.isdigit():
+                with open(root+"/memory.current") as f:
+                    available = min(available, int(limit)-int(f.read()))
+        return available >= 240*1024*1024
+    except (OSError, ValueError, StopIteration):
+        return False
+
+
+async def auto_pause(seconds):
+    try:
+        await asyncio.wait_for(auto_wake.wait(), seconds)
+    except asyncio.TimeoutError:
+        pass
+    auto_wake.clear()
+
+
+async def auto_scan(row, client):
+    seen, readings = set(), []
+    for url in vision_urls(row, True)[:4]:
+        if not url.startswith("https://photo.yupoo.com/"):
+            continue
+        if not auto_enabled or not auto_room():
+            return None
+        try:
+            data = await asyncio.wait_for(vision_image(url,client,deep=True),15)
+            frame = await asyncio.to_thread(auto_frame,data)
+            digest = hashlib.sha256(frame).digest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            async with ocr_lock:
+                readings.append(await auto_read(frame))
+        except VisionPhotoError as exc:
+            if str(exc) in ("HTTP 429","HTTP 403","HTTP 401"):
+                raise
+            continue
+        except (OSError, ValueError, asyncio.TimeoutError, Image.DecompressionBombError):
+            continue
+        if len(readings) >= 3:
+            break
+    if len(readings) < 2:
+        return None
+    return auto_evidence(row,readings)
+
+
+def auto_db():
+    import sqlite3
+    conn = sqlite3.connect(auto_path, timeout=0.2, isolation_level=None)
+    conn.execute("CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, enabled INTEGER)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS scans (
+        pid INTEGER PRIMARY KEY, signature TEXT, brand TEXT, model TEXT, retry INTEGER)""")
+    return conn
+
+
+async def auto_pass(db, client):
+    global auto_status
+    last = 9223372036854775807
+    errors = 0
+    async with pool.acquire() as con:
+        hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
+    while auto_enabled:
+        if (not auto_room() or photo_sync_lock.locked() or catalog_lock.locked()
+                or (vision_job and not vision_job.done())):
+            auto_status = "Пауза на время нагрузки или импорта"
+            await auto_pause(15)
+            continue
+        async with pool.acquire() as con:
+            rows = await con.fetch(f"""SELECT id,category_manual,category,name,description,photo_id,photo_url,
+                source,color_photos,album_id,title,photos_manual,{hint} FROM products
+                WHERE active=1 AND source='yupoo' AND id<$1 AND coalesce(title,'')=''
+                AND NOT coalesce(category_manual,false) AND NOT coalesce(photos_manual,false)
+                AND album_id IS DISTINCT FROM 'hoodie_main' ORDER BY id DESC LIMIT 60""", last)
+        if not rows:
+            return
+        for row in rows:
+            if not auto_enabled:
+                return
+            last = row["id"]
+            sig = auto_signature(row)
+            old = db.execute("SELECT signature,retry FROM scans WHERE pid=?", (last,)).fetchone()
+            if not sig or (old and old[0]==sig and (not old[1] or old[1]>time.time())):
+                continue
+            if not auto_candidate(row) or len([u for u in vision_urls(row,True)
+                    if u.startswith("https://photo.yupoo.com/")]) < 2:
+                continue
+            while auto_enabled and (not auto_room() or photo_sync_lock.locked() or catalog_lock.locked()
+                                    or (vision_job and not vision_job.done())):
+                auto_status = "Пауза на время нагрузки или импорта"
+                await auto_pause(15)
+            if not auto_enabled:
+                return
+            auto_status = f"Проверяю №{last}"
+            result = await auto_scan(row,client)
+            if not auto_enabled:
+                return
+            brand, model = result or ("","")
+            retry = 0 if result else int(time.time())+86400
+            db.execute("INSERT OR REPLACE INTO scans VALUES(?,?,?,?,?)",(last,sig,brand,model,retry))
+            if brand:
+                AUTO_RESULTS[last] = (sig,brand,model)
+            else:
+                AUTO_RESULTS.pop(last,None)
+            errors = 0 if result else errors+1
+            if errors >= 8:
+                raise RuntimeError("download")
+            await auto_pause(0.3)
+        await asyncio.sleep(0.1)
+
+
+async def auto_loop():
+    import shutil
+    global auto_status, auto_enabled
+    db = None
+    try:
+        db = auto_db()
+        setting = db.execute("SELECT enabled FROM config WHERE id=1").fetchone()
+        auto_enabled = not setting or bool(setting[0])
+        AUTO_RESULTS.update({i:(sig,b,m) for i,sig,b,m in db.execute(
+            "SELECT pid,signature,brand,model FROM scans WHERE brand<>''")})
+        async with ClientSession() as client:
+            while True:
+                if not auto_enabled:
+                    auto_status = "Отключено"
+                    await auto_pause(3600)
+                    continue
+                try:
+                    if not shutil.which("tesseract"):
+                        auto_status = "На сервере нет Tesseract"
+                        await auto_pause(600)
+                        continue
+                    probe = await asyncio.create_subprocess_exec(
+                        "tesseract","--list-langs",stdout=-1,stderr=-3)
+                    langs, _ = await probe.communicate()
+                    if probe.returncode or b"eng" not in langs.splitlines():
+                        auto_status = "Нет английского словаря Tesseract"
+                        await auto_pause(600)
+                        continue
+                    await auto_pass(db,client)
+                    if auto_enabled:
+                        auto_status = "Обход завершён. Проверяю новые товары каждые 15 минут"
+                        await auto_pause(900)
+                except Exception as exc:
+                    log.warning("Background OCR paused: %s",type(exc).__name__)
+                    auto_status = "Ошибка фото или OCR, следующая попытка через 15 минут"
+                    await auto_pause(900)
+    except Exception as exc:
+        auto_status = "Не удалось открыть локальный кэш распознавания"
+        log.warning("Automatic catalog hints disabled: %s", type(exc).__name__)
+    finally:
+        if db:
+            db.close()
+
+
+@dp.message_handler(commands=["autofix"], state="*")
+async def auto_command(message: types.Message):
+    global auto_enabled
+    if message.chat.type != "private" or not is_admin(message.from_user):
+        return
+    arg = (message.get_args() or "").strip().lower()
+    if arg not in ("","on","off","status"):
+        return await message.answer("/autofix — статус, /autofix off — отключить, /autofix on — включить.")
+    try:
+        db = auto_db()
+        try:
+            if arg in ("on","off"):
+                db.execute("INSERT OR REPLACE INTO config VALUES(1,?)",(int(arg=="on"),))
+                auto_enabled = arg=="on"
+                auto_wake.set()
+            total,valid,failed = db.execute("""SELECT count(*), count(nullif(brand,'')),
+                 count(nullif(retry,0)) FROM scans""").fetchone()
+        finally:
+            db.close()
+    except Exception:
+        return await message.answer("Кэш распознавания недоступен. Витрина работает отдельно.")
+    if arg in ("on","off"):
+        await vision_refresh()
+    state = ("Запускаю" if arg=="on" else auto_status) if auto_enabled else "Отключено"
+    await message.answer(f"{state}. В кэше: {total}. С подтверждением: {valid}. На повтор: {failed}.\n"
+                         "/autofix off — скрыть автоисправления, /autofix on — возобновить.")
 
 
 @dp.message_handler(commands=["catalog_check"], state="*")
@@ -2631,7 +2968,7 @@ async def check_catalog_names(message: types.Message):
         while True:
             async with pool.acquire() as con:
                 rows = await con.fetch(f"""SELECT id,category_manual,category,name,description,price,price_cny,
-                    sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,{hint}
+                    sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,photos_manual,{hint}
                     FROM products WHERE active=1 AND source='yupoo' AND id>$1
                     AND album_id IS DISTINCT FROM 'hoodie_main' ORDER BY id LIMIT 300""", last)
             if not rows:
@@ -2657,7 +2994,7 @@ async def inspect_names(message: types.Message):
     async with pool.acquire() as con:
         hint = "supplier_hint" if await has_supplier_hint(con) else "NULL::text AS supplier_hint"
         rows = await con.fetch(f"""SELECT id,category_manual,category,name,description,price,price_cny,
-            sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,{hint}
+            sizes,colors,photo_id,photo_url,source,color_photos,album_id,title,fixed_eur,photos_manual,{hint}
             FROM products WHERE active=1 AND id BETWEEN $1 AND $2 ORDER BY id""",lo,hi)
     # Use the same variant grouping and display logic as the storefront, without refreshing the cache.
     bodies = build_catalog(rows)
@@ -5630,8 +5967,7 @@ def build_catalog(rows):
         has_photo = bool((r["photo_url"] and str(r["photo_url"]).startswith("http")) or (r["photo_id"] and r["photo_id"] != DEFAULT_PHOTO_ID) or any(v for arr in cp_check.values() if isinstance(arr, list) for v in arr))
         if not has_photo:
             continue
-        r, model = resolved_product(r)
-        pb = product_bundle(r)
+        r, model, pb = auto_display(r)
         cp = cp_check if isinstance(cp_check, dict) else {}
         supplier = r["source"] == "yupoo" and r["album_id"] != "hoodie_main"
         source_name, hint, desc = supplier_labels(r) if supplier else (r["name"],r["supplier_hint"],r["description"])
@@ -5686,7 +6022,11 @@ def build_catalog(rows):
                 if raw_brand and raw_brand.lower() not in shoe.lower():
                     display = raw_brand + " " + display
             cover = r["photo_url"] or next((u for arr in cp.values() for u in arr if u), "")
-            data[-1]["_supplier"] = photo_key(cover).split("/")[0].lower() if "photo.yupoo.com/" in cover else "yupoo"
+            if r.get("_photo_brand"):
+                # A brand alone never identifies a style or justifies grouping.
+                data[-1]["_key"] = None
+            else:
+                data[-1]["_supplier"] = photo_key(cover).split("/")[0].lower() if "photo.yupoo.com/" in cover else "yupoo"
             measures = measurements(r["description"]) or measurements(r["name"])
             data[-1]["_display"] = display
             data[-1]["description"] = display + (f" · Замеры: {measures}" if measures else "")
@@ -6129,10 +6469,9 @@ async def handle_checkout_api(request):
         for it in data.get("items") or []:
             pid = int(it.get("product_id") or 0)
             size, color = (re.sub(r"[<>\"'`&]", "", str(it.get(k, ""))).strip()[:30] for k in ("size", "color"))
-            p = await con.fetchrow(f"SELECT id,category_manual,category,name,description,price,price_cny,source,album_id,photo_url,title,fixed_eur,{hint} FROM products WHERE id=$1 AND active=1", pid)
+            p = await con.fetchrow(f"SELECT id,category_manual,category,name,description,price,price_cny,source,album_id,photo_url,title,fixed_eur,sizes,photo_id,color_photos,photos_manual,{hint} FROM products WHERE id=$1 AND active=1", pid)
             if p and size and color:
-                p, model = resolved_product(p)
-                pb = product_bundle(p)
+                p, model, pb = auto_display(p)
                 valid_items.append({"product_id":p["id"],"name":order_item_name(p, (p, model)),"price":pb["price"],"price_mdl":pb["price_mdl"],"price_usd":pb["price_usd"],"price_eur":pb["price_eur"],"size":size,"color":color,"link":product_link(p["id"], color),"yupoo":yupoo_link(p["album_id"], p["photo_url"])})
                 total += pb["price"]
     if not valid_items:
@@ -6292,6 +6631,7 @@ async def main():
     except Exception:
         log.exception("Ошибка архивации кроссовок с 5 фото")
     refresh_catalog()
+    auto_task = asyncio.create_task(auto_loop())
     await bot.delete_webhook(drop_pending_updates=True)
 
     full_url = webapp_full_url()
