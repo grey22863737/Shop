@@ -364,6 +364,7 @@ def canonical_label(value):
 
 # Preserve the spelling used by the brand filter, including unusual capitalisation.
 EXTRA_BRANDS = {b.casefold(): b for b in (
+    "grounds",
     "MLB", "Premiata", "Klättermusen", "Keen", "Vareallday", "Rough Play", "Mertra", "Rhude", "Enfants Riches Déprimés", "Enfants Riches Deprimes", "Numeris",
     "Altra", "Tumi", "ALYX 9SM", "Topologie", "Gramicci", "Nanga", "Umbro", "Outdoor Products",
     "Satoshi Nakamoto", "Grailz", "Junya Watanabe", "Paul & Shark", "Choooself",
@@ -403,6 +404,9 @@ CARD_TYPES = [
     ("Обувь", "Sandals", "Сандалии", r"sandals?|сандалии"),
     ("Обувь", "Slides", "Шлёпанцы", r"slides?|slippers?|шл[её]панцы"),
     ("Обувь", "Sneakers", "Кроссовки", r"sneakers?|trainers?|кроссовки|кеды"),
+    ("Верхняя одежда", "Tracksuit", "Спортивный костюм", r"track[ -]?suits?|спортивный костюм"),
+    ("Верхняя одежда", "Football Kit", "Футбольная форма", r"football kit"),
+    ("Верхняя одежда", "Basketball Apparel", "Баскетбольная форма", r"nba basketball(?=\s+\d{8}\b)"),
     ("Верхняя одежда", "Long Sleeve", "Лонгслив", r"long[- ]?sleeves?|лонгслив"),
     ("Верхняя одежда", "Hoodie", "Худи", r"hoodies?|худи"),
     ("Верхняя одежда", "T-Shirt", "Футболка", r"t[- ]?shirts?|tees?|футболка"),
@@ -557,6 +561,7 @@ WEAR_NOTE = re.compile(
 # Only decode short masks at the start of an eight-digit supplier item.
 # Never interpret a size in the middle of a title as a brand.
 ARTICLE_MASKS = {
+    "VA L Y": "Vareallday", "K O": "Kenzo", "F D": "Fendi",
     "K T": "Kith", "M RT A": "Mertra", "R U E": "Rhude", "L E": "Loewe",
     "A I": "AMI Paris", "N K": "Nike", "D O": "Dior", "C.P.": "C.P. Company",
     "DREW": "Drew House", "SYNA": "Syna World",
@@ -581,6 +586,16 @@ def supplier_label(value):
         text = "Arc'teryx " + text
     if re.search(r"\bTF 20\d\d\b.*\b(?:CU4489|FB7921|IH4302|HV0949)\b", text, re.I):
         text = re.sub(r"\bTF\b", "Nike Tech Fleece", text, count=1)
+    text = re.sub(r"(?i)\bBD Batch (?=P-NUM689-\d{3}\b)", "BD Batch Numeris ", text)
+    text = re.sub(r"(?i)\brafsimons\b", "Raf Simons", text)
+    text = re.sub(r"(?i)\btee(?=_)", "T-Shirt ", text)
+    text = re.sub(r"(?i)\bff-white(?=\s+3\.0 off court)", "Off-White", text)
+    text = re.sub(r"(?i)\bLP(?=.*\bFA[A-Z]\d{4}(?!\d))", "Loro Piana", text)
+    text = re.sub(r"(?i)\bBD Batch GOOSE(?=\s+\d{5}\s+\d\d-\d\d)", "BD Batch Golden Goose", text)
+    if "skool" in text.lower() and not brand_of(text):
+        text = re.sub(r"(?i)\bBatch Skool(?=\s+\d\d-\d\d\s+VN[0O])", "Batch Vans Skool", text)
+    text = re.sub(r"\bVNO00(?=[A-Z0-9]{6}\b)", "VN000", text)
+    text = re.sub(r"(?<!\w)(\d{2,4})(?=(?:VA L Y|K O|F D)\s)", r"\1 ", text)
     text = ARTICLE_MASK.sub(lambda m: m["prefix"] + ARTICLE_MASKS[m["mask"]], text)
     text = re.sub(r"^(\s*(?:\d+\s+)?)L(?= & (?:NIGO|YAYOI KUSAMA|THE DARJEELING LIMITED)\b)", r"\1Louis Vuitton", text)
     text = re.sub(r"\bN W BA A E\b", "New Balance", text)
@@ -651,6 +666,9 @@ def order_item_name(row, resolved=None):
 def card_name(raw, category):
     brand = brand_of(raw)
     kind = card_type(raw)
+    if kind and ((category == "Кофты" and kind[1] in ("Hoodie", "Sweater", "Sweatshirt"))
+                 or (category == "Футболки" and kind[1] in ("T-Shirt", "Long Sleeve", "Polo"))):
+        category = kind[0]
     en, ru = kind[1:] if kind and kind[0] == category else CARD_DEFAULT.get(category, ("Item", "Товар"))
     return f"{brand} {en} / {ru}".strip()
 
@@ -1060,7 +1078,7 @@ def footwear_suffix(model):
 
 
 SUPPLIER_SHOES = {
-    "Maison Mihara Yasuhiro Blakey": r"blakey(?=\s+(?:735|mmy)\b)",
+    "Maison Mihara Yasuhiro Blakey": r"blakey(?=\s+(?:7\d\d|mmy)\b)",
     "Onitsuka Tiger Mexico 66 SD": r"me\s*xico 66 sd",
     "New Balance 750": r"nb750(?=\s+3\d-4\d)",
     "Mizuno Wave Rider 10": r"wave rider 10",
@@ -1218,6 +1236,12 @@ SUPPLIER_SHOES = {
     "Rick Owens Vintage Sneaks": r"rick owens vintage sneaks",
     "Raf Simons Pharaxus": r"raf simons pharaxus",
     "Birkenstock Arizona Birkibuc": r"birken(?:stock)? arizona birkibuc",
+    "Saucony Endorphin Elite 3": r"endorphin elite 3",
+    "Saucony Endorphin Speed 5": r"endorphin speed 5",
+    "Prada PRAX 01": r"prax 0?1",
+    "Gucci Rhyton": r"rhyton(?= yo\b)|gucci rhyton",
+    "grounds MOOPIE": r"(?:m batch|grounds) moopie(?= (?:black |green |purple )?\d)",
+    "Off-White Off Court 3.0": r"3\.0 off court(?! low)|off court 3\.0",
     "Crocs Classic Clog": r"crocs classic clog",
 }
 SUPPLIER_SHOE_RE = re.compile(r"(?<![a-z0-9])(?:" + "|".join(
@@ -1319,6 +1343,9 @@ def source_shoe_name(name, brand):
         return None
     if re.search(r"(?i)\b(?:Vibram FiveFingers|Bottega Veneta|Birkenstock)\b", name) and not shoe_core(CARD_BRAND.sub(" ", name)):
         return None
+    if re.search(r"(?i)\b(?:Loro Piana|Vans Skool)\b", name) and re.search(
+            r"(?i)\b(?:FA[A-Z]\d{4}|VN0\w{7,8})", name):
+        return None
     if not brand or re.search(r"(?i)https?://|whatsapp|telegram|@|yupoo", name):
         return None
     name = re.sub(r"^C\d+\s+", "", name)
@@ -1374,7 +1401,7 @@ def resolved_product(row):
     # formats, but cannot justify assigning the whole brand a single model.
     if (not model and sneaker and not title and not row.get("category_manual")
             and category == "Верхняя одежда" and re.search(
-                r"^(?:C\d+\s+)?(?:(?:\w+\s+)?Batch\s+)?(?:Golden Goose(?: Deluxe Brand)?(?: \d+| Green| Pink| Black)?|"
+                r"^(?:C\d+\s+)?(?:(?:\w+\s+)?Batch\s+)?(?:Numeris P-NUM689-\d{3}|Golden Goose(?: Deluxe Brand)?(?: \d+| Green| Pink| Black)?|"
                 r"(?:Maison )?Mihara Yasuhiro\s+No\.?\s*\d+)$", name, re.I)):
         category = "Обувь"
     if (not model and sneaker and category == "Обувь" and (not title or generic)
